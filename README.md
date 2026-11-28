@@ -28,6 +28,8 @@ What EXLR8 adds is:
 Decode quality comes from calibrated rounding (GPTQ/LDLQ against real activation statistics).
 
 A pure-PyTorch reference loader for the format is in [`loader/`](loader/). Every file and tensor is listed in [FORMAT.md](FORMAT.md).
+CUDA kernels that decode trellis tiles and run a linear layer straight from the codes are in [`kernels/`](kernels/),
+packaged for Hugging Face's kernel-builder.
 
 The provider based Python fileset writer is in [`exlr8writer/`](exlr8writer/). It connects to a caller's checkpoint or quantization workflow through a small layer data hook.
 
@@ -269,3 +271,12 @@ instead of contiguous ranges, and per-half widths are fine because the table is 
 | Rounding | LDLQ against calibration Hessians, per tensor | LDLQ against calibration Hessians, shared across widths |
 | Rotation | per-tensor side vectors | shared per-layer hidden-side rotation → one activation rotate per token |
 | Topology | format knows nothing about TP | one sharding rule for TP=3–7; range-fetchable slices |
+
+---
+
+## License
+
+The format specifications, the writer and the kernels are dual-licensed under [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE), at your option. The reference loader follows exllamav3's operations and keeps
+exllamav3's MIT license ([`loader/LICENSE`](loader/LICENSE)), and so does `kernels/tests/reference.py`, a copy of the
+loader's tile decode. Files under `calibration/sources/` keep the licenses and attributions stated beside them.

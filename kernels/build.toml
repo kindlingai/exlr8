@@ -1,0 +1,20 @@
+[general]
+name = "exlr8"
+version = 1
+edition = 6
+license = "MIT OR Apache-2.0"
+backends = ["cuda"]
+
+[general.hub]
+repo-id = "kindlingai/exlr8"
+
+[torch]
+src = [
+    "torch-ext/torch_binding.cpp",
+    "torch-ext/torch_binding.h",
+]
+
+[kernel.exlr8]
+language = "cpp-cuda"
+depends = ["torch"]
+src = ["exlr8_cuda/exlr8.cu"]
