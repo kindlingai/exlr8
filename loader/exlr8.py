@@ -848,13 +848,50 @@ def check_requires(manifest):
         raise ValueError(f"requires mixing {req['mixing']!r}, not one of {MIXING}")
 
 
+def _load_manifest_safetensors(path):
+    f = SafeFile(path)
+    fmt = f.meta.get("format")
+    if fmt != "exlr8-v4-manifest":
+        raise ValueError(f"{f.path}: format {fmt!r} is not 'exlr8-v4-manifest'")
+    raw = f.meta.get("manifest")
+    if not raw:
+        raise ValueError(f"{f.path}: safetensors manifest missing 'manifest' metadata")
+    m = json.loads(raw)
+    if not isinstance(m, dict):
+        raise ValueError(f"{f.path}: manifest metadata must decode to a JSON object")
+    if "name" in f.meta and "name" in m and f.meta["name"] != m["name"]:
+        raise ValueError(f"{f.path}: manifest name {f.meta['name']!r} != {m['name']!r}")
+    if "set_id" in f.meta and "set_id" in m and f.meta["set_id"] != m["set_id"]:
+        raise ValueError(f"{f.path}: manifest set_id {f.meta['set_id']!r} != {m['set_id']!r}")
+    check_requires(m)
+    m["_manifest_path"] = os.path.realpath(path)
+    return m
+
+
 def load_manifest(root, name):
+    """Load a release manifest by file path or variant name (supports both `.json` and single-file `.safetensors`
+    manifests per FORMAT.md "Manifest safetensors")."""
     if os.path.isfile(name):
         path = name
+    elif name.endswith((".json", ".safetensors")):
+        cand = os.path.join(root, "manifests", name)
+        path = cand if os.path.isfile(cand) else os.path.join(root, name)
     else:
-        fname = name if name.endswith(".json") else f"exlr8-manifest-{name}.json"
-        cand = os.path.join(root, "manifests", fname)
-        path = cand if os.path.isfile(cand) else os.path.join(root, fname)
+        found = []
+        for ext in (".safetensors", ".json"):
+            fname = f"exlr8-manifest-{name}{ext}"
+            for base in (os.path.join(root, "manifests"), root):
+                cand = os.path.join(base, fname)
+                if os.path.isfile(cand):
+                    found.append(cand)
+                    break
+        if len(found) > 1:
+            raise ValueError(f"ambiguous manifest {name!r}: found both {found[0]!r} and {found[1]!r}")
+        if not found:
+            raise FileNotFoundError(os.path.join(root, "manifests", f"exlr8-manifest-{name}.json"))
+        path = found[0]
+    if path.endswith(".safetensors"):
+        return _load_manifest_safetensors(path)
     with open(path) as f:
         m = json.load(f)
     check_requires(m)
@@ -864,6 +901,7 @@ def load_manifest(root, name):
 QHEAL_DENSE_SCALES = frozenset({"suh", "svh", "s4", "s8", "scale", "e8m0"})
 QHEAL_EXPERT_RE = re.compile(r"^(?:shared\.)?k\d+(?:p5)?\.(?:(?:gate|up)\.(?:su_block|svh)|down\.(?:sv_block|suh))$")
 QHEAL_SCOPE_RE = re.compile(r"^(?:(dense\.L\d{3}|experts\.L\d{3}|vocab)|(extra\.[^.]+))\.(.+)$")
+MANIFEST_SLICE_RE = re.compile(r"^slices\.tp(\d+)\.([^.]+)\.rank(\d+)\.(.+)$")
 
 
 def _check_qheal_tensor(base, ov, label):
@@ -875,43 +913,47 @@ def _check_qheal_tensor(base, ov, label):
 
 
 def load_qheal(root, manifest):
-    """Per-manifest qheal side-vector and norm overrides (FORMAT.md "Manifest qheal safetensors"), keyed by
-    {scope: {stored_name: tensor}} where scope is `dense.Lnnn`, `vocab`, `extra.NAME`, or `experts.Lnnn`."""
-    spec = manifest.get("qheal") if manifest else None
-    if spec is None:
+    """Per-manifest qheal side-vector and norm overrides from a safetensors manifest (FORMAT.md "Manifest safetensors"),
+    keyed by {scope: {stored_name: tensor}} where scope is `dense.Lnnn`, `vocab`, `extra.NAME`, or `experts.Lnnn`."""
+    path = manifest.get("_manifest_path") if manifest else None
+    if not path:
         return {}
-    paths = [spec] if isinstance(spec, str) else spec
-    if not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths):
-        raise ValueError("manifest qheal must be a non-empty relative path string or list of strings")
-    root_real = os.path.realpath(root)
+    f = SafeFile(path)
+    fmt = f.meta.get("format")
+    if fmt != "exlr8-v4-manifest":
+        raise ValueError(f"{f.path}: format {fmt!r} is not 'exlr8-v4-manifest'")
     out = {}
-    for rel in paths:
-        if os.path.isabs(rel) or ".." in rel.replace("\\", "/").split("/"):
-            raise ValueError(f"manifest qheal path escapes release root: {rel!r}")
-        full = os.path.realpath(os.path.join(root_real, rel))
-        if not (full == root_real or full.startswith(root_real + os.sep)):
-            raise ValueError(f"manifest qheal path escapes release root: {rel!r}")
-        f = SafeFile(full)
-        fmt = f.meta.get("format")
-        if fmt != "exlr8-v4-qheal":
-            raise ValueError(f"{f.path}: format {fmt!r} is not 'exlr8-v4-qheal'")
-        if "manifest" in f.meta and "name" in manifest and f.meta["manifest"] != manifest["name"]:
-            raise ValueError(f"{f.path}: qheal manifest {f.meta['manifest']!r} != {manifest['name']!r}")
-        if "set_id" in f.meta and "set_id" in manifest and f.meta["set_id"] != manifest["set_id"]:
-            raise ValueError(f"{f.path}: qheal set_id {f.meta['set_id']!r} != {manifest['set_id']!r}")
-        for full_name in f.names():
-            m = QHEAL_SCOPE_RE.match(full_name)
-            if not m:
-                raise ValueError(f"{f.path}: invalid qheal tensor scope {full_name!r}")
-            scope = m.group(1) or m.group(2)
-            stored = m.group(3)
-            bucket = out.setdefault(scope, {})
-            if stored in bucket:
-                raise ValueError(f"{f.path}: duplicate qheal tensor {full_name!r}")
-            t = f.get(full_name)
-            if t.is_floating_point() and not torch.isfinite(t).all():
-                raise ValueError(f"{f.path}: qheal {full_name} has non-finite values")
-            bucket[stored] = t
+    for full_name in f.names():
+        if MANIFEST_SLICE_RE.match(full_name):
+            continue
+        m = QHEAL_SCOPE_RE.match(full_name)
+        if not m:
+            raise ValueError(f"{f.path}: invalid manifest tensor namespace {full_name!r}")
+        scope = m.group(1) or m.group(2)
+        stored = m.group(3)
+        t = f.get(full_name)
+        if t.is_floating_point() and not torch.isfinite(t).all():
+            raise ValueError(f"{f.path}: qheal {full_name} has non-finite values")
+        out.setdefault(scope, {})[stored] = t
+    return out
+
+
+def load_manifest_slices(manifest, tp, store, rank):
+    """Optional bundled TP index slice tensors for `(tp, store, rank)` stored inside a safetensors manifest under
+    `slices.tp{tp}.{store}.rank{rank}.<tensor>` (FORMAT.md "Manifest safetensors"). Returns `{}` if none."""
+    path = manifest.get("_manifest_path") if manifest else None
+    if not path:
+        return {}
+    f = SafeFile(path)
+    prefix = f"slices.tp{int(tp)}.{store}.rank{int(rank)}."
+    out = {}
+    for full_name in f.names():
+        if not full_name.startswith(prefix):
+            continue
+        t = f.get(full_name)
+        if t.is_floating_point() and not torch.isfinite(t).all():
+            raise ValueError(f"{f.path}: slice {full_name} has non-finite values")
+        out[full_name[len(prefix):]] = t
     return out
 
 

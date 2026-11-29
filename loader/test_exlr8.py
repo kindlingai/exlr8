@@ -1187,21 +1187,37 @@ def test_manifest_qheal_safetensors(tmp_path):
             "0": {"gate": [[4], [4]], "up": [[4], [4]], "down": [4, 4], "shared": {"gate": [4], "up": [4], "down": 4}},
         },
     }
-    base_layer = x.load_layer(str(rel), base_manifest, 0, dtype=torch.float32, verify=True)
-    base_vocab = x.load_vocab(str(rel), dtype=torch.float32, verify=True, manifest=base_manifest)
+    with open(rel / "manifests" / "exlr8-manifest-bit225.json", "w") as f:
+        json.dump(base_manifest, f)
+    loaded_base = x.load_manifest(str(rel), "bit225")
+    base_layer = x.load_layer(str(rel), loaded_base, 0, dtype=torch.float32, verify=True)
+    base_vocab = x.load_vocab(str(rel), dtype=torch.float32, verify=True, manifest=loaded_base)
+    assert x.load_manifest_slices(loaded_base, 2, "k4", 0) == {}
 
-    # Build a valid qheal overlay doubling norm, q_proj.svh, vocab norm, and expert gate.svh
+    # Build a single-file safetensors manifest (exlr8-manifest-qh225.safetensors) with qheal overrides + bundled slices
     idx_sf = x.SafeFile(str(rel / "experts" / "exlr8-layer-000.index.safetensors"))
     gate_svh_2x = (idx_sf.get("k4.gate.svh").float() * 2.0).to(torch.float16)
     q_svh_2x = (q_proj["self_attn.q_proj.svh"].float() * 2.0).to(torch.float16)
-    write_st(str(rel / "manifests" / "exlr8-qheal-bit225.safetensors"), {
+    slice_chan = torch.ones((2, 3, 128), dtype=torch.float16)
+    slice_block = torch.full((3, 3, 1), 0.5, dtype=torch.float16)
+    qh_meta_obj = {**base_manifest, "name": "qh225"}
+    qh_path = str(rel / "manifests" / "exlr8-manifest-qh225.safetensors")
+    write_st(qh_path, {
         "dense.L000.input_layernorm.weight": ("BF16", norm_base * 2.0),
         "dense.L000.self_attn.q_proj.svh": ("F16", q_svh_2x),
         "vocab.norm.weight": ("BF16", vnorm_base * 3.0),
         "experts.L000.k4.gate.svh": ("F16", gate_svh_2x),
-    }, {"format": "exlr8-v4-qheal", "manifest": "bit225", "set_id": "abc123"})
+        "slices.tp2.k4.rank0.L000.chan": ("F16", slice_chan),
+        "slices.tp2.k4.rank0.L000.block": ("F16", slice_block),
+    }, {
+        "format": "exlr8-v4-manifest",
+        "manifest": json.dumps(qh_meta_obj),
+        "name": "qh225",
+        "set_id": "abc123",
+    })
 
-    q_manifest = {**base_manifest, "qheal": "manifests/exlr8-qheal-bit225.safetensors"}
+    q_manifest = x.load_manifest(str(rel), "qh225")
+    assert q_manifest["name"] == "qh225"
     healed_layer = x.load_layer(str(rel), q_manifest, 0, dtype=torch.float32, verify=True)
     healed_vocab = x.load_vocab(str(rel), dtype=torch.float32, verify=True, manifest=q_manifest)
 
@@ -1214,56 +1230,81 @@ def test_manifest_qheal_safetensors(tmp_path):
                        base_layer["model.layers.0.mlp.experts.0.up_proj.weight"])
     assert torch.equal(healed_vocab["model.norm.weight"], vnorm_base * 3.0)
 
-    # Path traversal and absolute path refused
-    for bad_path in ("../escape.safetensors", "/etc/passwd"):
-        with pytest.raises(ValueError, match="escapes release root"):
-            x.load_qheal(str(rel), {**base_manifest, "qheal": bad_path})
+    # Bundled TP index slices readable directly from the manifest safetensors file
+    sl0 = x.load_manifest_slices(q_manifest, 2, "k4", 0)
+    assert set(sl0) == {"L000.chan", "L000.block"}
+    assert torch.equal(sl0["L000.chan"], slice_chan)
+    assert torch.equal(sl0["L000.block"], slice_block)
+    assert x.load_manifest_slices(q_manifest, 2, "k4", 1) == {}
 
-    # Wrong format, manifest name, or set_id refused
-    write_st(str(rel / "manifests" / "bad-fmt.safetensors"), {
-        "vocab.norm.weight": ("BF16", vnorm_base),
-    }, {"format": "exlr8-v4"})
-    with pytest.raises(ValueError, match="exlr8-v4-qheal"):
-        x.load_qheal(str(rel), {**base_manifest, "qheal": "manifests/bad-fmt.safetensors"})
+    # Ambiguous same-name .json + .safetensors refused
+    with open(rel / "manifests" / "exlr8-manifest-qh225.json", "w") as f:
+        json.dump(qh_meta_obj, f)
+    with pytest.raises(ValueError, match="ambiguous manifest"):
+        x.load_manifest(str(rel), "qh225")
+    os.remove(rel / "manifests" / "exlr8-manifest-qh225.json")
 
-    with pytest.raises(ValueError, match="qheal manifest"):
-        x.load_qheal(str(rel), {**q_manifest, "name": "bit325"})
+    # Wrong format, missing manifest JSON, mismatched name or set_id refused
+    bad_fmt = str(rel / "manifests" / "exlr8-manifest-badfmt.safetensors")
+    write_st(bad_fmt, {"vocab.norm.weight": ("BF16", vnorm_base)}, {"format": "exlr8-v4"})
+    with pytest.raises(ValueError, match="exlr8-v4-manifest"):
+        x.load_manifest(str(rel), bad_fmt)
 
-    with pytest.raises(ValueError, match="qheal set_id"):
-        x.load_qheal(str(rel), {**q_manifest, "set_id": "different"})
+    bad_nom = str(rel / "manifests" / "exlr8-manifest-nom.safetensors")
+    write_st(bad_nom, {"vocab.norm.weight": ("BF16", vnorm_base)}, {"format": "exlr8-v4-manifest"})
+    with pytest.raises(ValueError, match="missing 'manifest' metadata"):
+        x.load_manifest(str(rel), bad_nom)
 
-    # Duplicate keys across listed files refused
-    with pytest.raises(ValueError, match="duplicate qheal"):
-        x.load_qheal(str(rel), {**base_manifest, "qheal": [
-            "manifests/exlr8-qheal-bit225.safetensors",
-            "manifests/exlr8-qheal-bit225.safetensors",
-        ]})
+    bad_name = str(rel / "manifests" / "exlr8-manifest-badname.safetensors")
+    write_st(bad_name, {"vocab.norm.weight": ("BF16", vnorm_base)}, {
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj), "name": "bit325",
+    })
+    with pytest.raises(ValueError, match="manifest name"):
+        x.load_manifest(str(rel), bad_name)
 
-    # Non-finite values refused
+    bad_set = str(rel / "manifests" / "exlr8-manifest-badset.safetensors")
+    write_st(bad_set, {"vocab.norm.weight": ("BF16", vnorm_base)}, {
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj), "set_id": "different",
+    })
+    with pytest.raises(ValueError, match="manifest set_id"):
+        x.load_manifest(str(rel), bad_set)
+
+    # Non-finite values and invalid namespace refused
     nan_norm = norm_base.clone()
     nan_norm[0] = float("nan")
-    write_st(str(rel / "manifests" / "bad-nan.safetensors"), {
-        "vocab.norm.weight": ("BF16", nan_norm),
-    }, {"format": "exlr8-v4-qheal"})
+    bad_nan = str(rel / "manifests" / "exlr8-manifest-badnan.safetensors")
+    write_st(bad_nan, {"vocab.norm.weight": ("BF16", nan_norm)}, {
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj),
+    })
     with pytest.raises(ValueError, match="non-finite"):
-        x.load_qheal(str(rel), {**base_manifest, "qheal": "manifests/bad-nan.safetensors"})
+        x.load_qheal(str(rel), x.load_manifest(str(rel), bad_nan))
+
+    bad_ns = str(rel / "manifests" / "exlr8-manifest-badns.safetensors")
+    write_st(bad_ns, {"unknown.foo": ("BF16", vnorm_base)}, {
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj),
+    })
+    with pytest.raises(ValueError, match="invalid manifest tensor namespace"):
+        x.load_qheal(str(rel), x.load_manifest(str(rel), bad_ns))
 
     # Disallowed discrete code / sign tensor override refused
-    write_st(str(rel / "manifests" / "bad-code.safetensors"), {
-        "dense.L000.self_attn.q_proj.trellis": q_proj["self_attn.q_proj.trellis"],
-    }, {"format": "exlr8-v4-qheal"})
+    bad_code = str(rel / "manifests" / "exlr8-manifest-badcode.safetensors")
+    write_st(bad_code, {"dense.L000.self_attn.q_proj.trellis": q_proj["self_attn.q_proj.trellis"]}, {
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj),
+    })
     with pytest.raises(ValueError, match="not an eligible dense scale"):
-        x.load_layer(str(rel), {**base_manifest, "qheal": "manifests/bad-code.safetensors"}, 0)
+        x.load_layer(str(rel), x.load_manifest(str(rel), bad_code), 0)
 
-    write_st(str(rel / "manifests" / "bad-sign.safetensors"), {
-        "experts.L000.signs.in": ("I8", idx_sf.get("signs.in")),
-    }, {"format": "exlr8-v4-qheal"})
+    bad_sign = str(rel / "manifests" / "exlr8-manifest-badsign.safetensors")
+    write_st(bad_sign, {"experts.L000.signs.in": ("I8", idx_sf.get("signs.in"))}, {
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj),
+    })
     with pytest.raises(ValueError, match="not an eligible expert side vector"):
-        x.load_layer(str(rel), {**base_manifest, "qheal": "manifests/bad-sign.safetensors"}, 0)
+        x.load_layer(str(rel), x.load_manifest(str(rel), bad_sign), 0)
 
     # Shape mismatch refused
-    write_st(str(rel / "manifests" / "bad-shape.safetensors"), {
-        "vocab.norm.weight": ("BF16", torch.ones(64, dtype=torch.bfloat16)),
-    }, {"format": "exlr8-v4-qheal"})
+    bad_shape = str(rel / "manifests" / "exlr8-manifest-badshape.safetensors")
+    write_st(bad_shape, {"vocab.norm.weight": ("BF16", torch.ones(64, dtype=torch.bfloat16))}, {
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj),
+    })
     with pytest.raises(ValueError, match="expected"):
-        x.load_vocab(str(rel), manifest={**base_manifest, "qheal": "manifests/bad-shape.safetensors"})
+        x.load_vocab(str(rel), manifest=x.load_manifest(str(rel), bad_shape))

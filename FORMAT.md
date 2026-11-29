@@ -8,7 +8,7 @@ Reference decoder: [`loader/exlr8.py`](loader/exlr8.py).
 |---|---|---|
 | v2 | trellis widths K2-K4 in the mcg codebook, native stores | `exlr8-v2` |
 | v3 | the mul1 and pmcgx codebooks, selected by tensor name | `exlr8-v2` (unchanged) |
-| v4 | widths K0.5-K6 with pair-codebook half widths, the pmul1x codebook, fp16 (`-f16`) codebooks, mixed codebooks, manifest `requires`, manifest [qheal safetensors](#manifest-qheal-safetensors), dense codebooks, dense matrices at several widths, dense [matrix descriptions](#matrix-descriptions) in metadata `matrices`, [int8 dense groups](#int8-groups) | `exlr8-v4` |
+| v4 | widths K0.5-K6 with pair-codebook half widths, the pmul1x codebook, fp16 (`-f16`) codebooks, mixed codebooks, manifest `requires`, [safetensors manifests](#manifest-safetensors) (qheal + optional TP slices), dense codebooks, dense matrices at several widths, dense [matrix descriptions](#matrix-descriptions) in metadata `matrices`, [int8 dense groups](#int8-groups) | `exlr8-v4` |
 
 A v4 release writes the v4 strings in every file and manifest. A v4 reader also reads `exlr8-v2` files, whose
 features are a subset; a v2 reader refuses v4 files by their `format`.
@@ -62,7 +62,7 @@ experts/exlr8-layer-LLL.index.safetensors      MoE layers: offsets, side data, c
 experts/exlr8-layer-LLL.kK.safetensors         MoE layers: trellis bytes, one file per stored K (width name)
 experts/exlr8-layer-LLL.STORE.safetensors      MoE layers: native store bytes, one file per native store
 manifests/exlr8-manifest-NAME.json             width per unit
-manifests/exlr8-qheal-NAME.safetensors         optional per-manifest qheal side-vector and norm overlay
+manifests/exlr8-manifest-NAME.safetensors      self-contained manifest with qheal overrides and optional TP slices
 index-slices/tpN/STORE/rankR.safetensors       one rank's share of every index file, per store (kK or native)
 hashes/<path>.sha256                           "<sha256> <bytes>"; expert files without the experts/ prefix
 ```
@@ -75,12 +75,12 @@ hashes/<path>.sha256                           "<sha256> <bytes>"; expert files 
 | data start | 65,536 (header padded with spaces) |
 | tensor offsets | multiples of 65,536 |
 | gaps | `__pad.N` uint8 zeros |
-| `__metadata__.format` | `exlr8-v4` (`exlr8-v4-index-slice` for index slices, `exlr8-v4-qheal` for qheal overlays) |
+| `__metadata__.format` | `exlr8-v4` (`exlr8-v4-index-slice` for index slices, `exlr8-v4-manifest` for safetensors manifests) |
 | `__metadata__.scheme` | `exlr8-trellis-v4`; `exlr8-native-v4` in a release with no trellis data. Rounding belongs to each [codebook](#codebook) |
 
-Index slices and qheal overlays are the exceptions: they are packed, with the header padded with spaces to a multiple of
-8, tensors in order of decreasing item size and then by name (so each is naturally aligned), no `__pad.N` and no
-`scheme`.
+Index slices and safetensors manifests are the exceptions: they are packed, with the header padded with spaces to a
+multiple of 8, tensors in order of decreasing item size and then by name (so each is naturally aligned), no `__pad.N`
+and no `scheme`.
 
 ## experts/exlr8-layer-LLL.kK.safetensors
 
@@ -563,7 +563,6 @@ are vectors, stored as-is. The vision tower and aligner are `exlr8-extra-vision`
 | `layers["L"].down` | [E] widths, one per expert |
 | `layers["L"].shared` | `{"gate": [U], "up": [U], "down": K}` |
 | `dense["L"]` | `{"<stored name>": K}` for every matrix of `exlr8-dense-LLL` stored at several [widths](#dense-widths); absent when no file has one |
-| `qheal` | optional relative path (string) or list of relative paths to [qheal safetensors](#manifest-qheal-safetensors) files; absent when none |
 | `requires` | what an engine needs to serve the manifest, below |
 
 A width is K (a JSON number: `4`, `4.5`), or a native store's name.
@@ -585,46 +584,51 @@ v4 manifest carries `requires`; an `exlr8-v2-manifest` has none, and the engine 
 layer by layer.
 
 GLM-5.3 names: `bit225` `bit243` `bit260` `bit325` `bit338` (≈ 2.25 … 3.38 routed bits/weight, KL-optimised),
-`down1` / `home` / `up1` (≈ 2.25 / 3.25 / 4.0).
+`down1` / `home` / `up1` (≈ 2.25 / 3.25 / 4.0); qheal manifest names use `qh` + bits, e.g. `qh225`
+(`manifests/exlr8-manifest-qh225.safetensors`).
 
-### Manifest qheal safetensors
+### Manifest safetensors
 
-A manifest may carry an optional `qheal` key naming one relative path (string) or a list of relative paths to packed
-safetensors files inside the release, typically `manifests/exlr8-qheal-NAME.safetensors`. A qheal file replaces
-continuous scales, side vectors and non-matrix vectors (such as norms) for that manifest alone, leaving the shared
-`dense/`, `experts/` and `index-slices/` files immutable across manifests.
+A manifest that carries qheal overrides (and optionally bundled TP index slices) is stored as a single packed
+safetensors file at `manifests/exlr8-manifest-NAME.safetensors` (for example
+`manifests/exlr8-manifest-qh225.safetensors`) instead of a `.json` file. Because older clients only open
+`exlr8-manifest-NAME.json`, they will not silently load a qhealed manifest without applying its overrides. A release
+must not ship both `exlr8-manifest-NAME.json` and `exlr8-manifest-NAME.safetensors` for the same `NAME`.
 
-Refuse `qheal` paths that are absolute, escape the release root (`..`), or fail to open. If `qheal` lists several
-files, refuse duplicate tensor names across them.
+The shared `dense/`, `experts/` and `index-slices/` files remain immutable across manifests.
 
 | metadata | contents |
 |---|---|
-| `format` | `exlr8-v4-qheal` (required) |
-| `manifest` | manifest `name` this overlay targets; when present, must match the manifest's `name` |
-| `set_id` | release `set_id` this overlay was built against; when present alongside a manifest `set_id`, must match |
+| `format` | `exlr8-v4-manifest` (required) |
+| `manifest` | JSON-encoded manifest object with the exact same schema as `exlr8-manifest-NAME.json` (required) |
+| `name` | optional copy of the manifest `name`; when present, must match `manifest.name` |
+| `set_id` | optional copy of the release `set_id`; when present alongside `manifest.set_id`, must match |
+| `slices` | optional JSON object `{"tpN/<store>/rankR": {...}}` giving per-slice metadata when full TP index slices are bundled |
 
-Every tensor name scopes one target tensor in a base release file:
+Every tensor in `manifests/exlr8-manifest-NAME.safetensors` belongs to one of five namespaces:
 
-| tensor prefix | target file | eligible stored names |
+| tensor prefix | target | eligible stored names |
 |---|---|---|
 | `dense.Lnnn.<name>` | `dense/exlr8-dense-LLL.safetensors` | any non-matrix vector (norms, biases, sinks), or a stored matrix's scale / side vector (`.suh`, `.svh`, `.s4`, `.s8`, `.scale`, `.e8m0`, including multi-width `M.kK.<suffix>`) |
 | `vocab.<name>` | `dense/exlr8-vocab.safetensors` | same as `dense.Lnnn.<name>` |
 | `extra.<NAME>.<name>` | `dense/exlr8-extra-NAME.safetensors` | same as `dense.Lnnn.<name>` |
 | `experts.Lnnn.<name>` | `experts/exlr8-layer-LLL.index.safetensors` | expert side vectors only: `PkK.gate.su_block`, `PkK.up.su_block`, `PkK.down.sv_block`, `PkK.gate.svh`, `PkK.up.svh`, `PkK.down.suh` |
+| `slices.tpN.<store>.rankR.<tensor>` | TP index slice `(tpN, store, rankR)` | tensor names from [`index-slices/tpN/kK/rankR.safetensors`](#index-slicestpnkkrankrsafetensors) (e.g. `L040.chan`, `L040.block`, or full slice tensors `L040.units`, `L040.offset`, `L040.checksum`, `L040.signs`, `L040.codebook`) |
 
 Rules:
-- Every tensor in a qheal file must address an existing eligible tensor in the release with identical dtype and shape,
-  and all values must be finite (no NaN or Inf).
+- Every qheal tensor (`dense.*`, `vocab.*`, `extra.*`, `experts.*`) must address an existing eligible tensor in the
+  release with identical dtype and shape, and all floating-point values must be finite (no NaN or Inf).
 - Refuse any attempt to override discrete code tensors (`trellis`, `rows`, `q4`, `q8`, `fp8`, `bf16`, `fp32`), sign
   tensors (`signs.in`, `signs.out`), `record`, `index`, `checksum`, `err_*` or `heldout_tokens`, or any tensor absent
   from the base file.
 - **Checksums stay on the base files.** Verify dense, expert and index-slice checksums against the unmodified base
   tensors first, then substitute the qheal tensors in memory before decoding or serving.
-- **TP index slices.** A reader loading `index-slices/tpN/kK/rankR.safetensors` verifies `Lnnn.checksum` against the
-  base slice first, then overwrites the rank's owned slices of `Lnnn.chan` and `Lnnn.block` in memory from
-  `experts.Lnnn.*`.
-- **Hashes.** `hashes/manifests/exlr8-qheal-NAME.safetensors.sha256` uses the same `"<sha256> <bytes>"` format as other
-  release files.
+- **Bundled TP index slices.** Engines serving from TP index slices may read pre-healed rank slices directly from
+  `slices.tpN.<store>.rankR.*` inside the manifest safetensors file (if present for the active `(tp, store, rank)`),
+  or otherwise load `index-slices/tpN/<store>/rankR.safetensors`, verify `Lnnn.checksum` against the base slice, and
+  overwrite the rank's owned slices of `Lnnn.chan` and `Lnnn.block` in memory from `experts.Lnnn.*`.
+- **Hashes.** `hashes/manifests/exlr8-manifest-NAME.safetensors.sha256` uses the same `"<sha256> <bytes>"` format as
+  other release files.
 
 ## index-slices/tpN/kK/rankR.safetensors
 
