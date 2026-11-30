@@ -405,7 +405,7 @@ def decode_native(codes, scales, store):
 class ExpertLayer:
     """One MoE layer's index file and its per-width trellis and native store files."""
 
-    def __init__(self, root, L, device="cpu"):
+    def __init__(self, root, L, device="cpu", qheal=None):
         self.L, self.device = L, device
         base = os.path.join(root, "experts", f"exlr8-layer-{L:03d}")
         self.index = SafeFile(base + ".index.safetensors")
@@ -419,6 +419,14 @@ class ExpertLayer:
         self.shared_widths = _widths(meta["shared_widths"]) + _stores(meta.get("shared_stores"))
         self.files = {}
         self.base = base
+        self.qheal = {}
+        if qheal:
+            for name, ov in qheal.items():
+                if not QHEAL_EXPERT_RE.match(name):
+                    raise ValueError(f"qheal experts.L{L:03d}.{name}: not an eligible expert side vector")
+                if name not in self.t:
+                    raise ValueError(f"qheal experts.L{L:03d}.{name}: absent from {self.index.path}")
+                self.qheal[name] = _check_qheal_tensor(self.t[name], ov, f"experts.L{L:03d}.{name}")
 
     def trellis_file(self, K):
         """(file, codebook, mixed) for width K: mixed is None, or for a mixed file {"names": codebook by id,
@@ -483,14 +491,19 @@ class ExpertLayer:
         raw = f.read(off, length)
         c = slice(128 * h, 128 * h + 128)
         if p == "down":
-            chan, block = self.t[k + "down.suh"][j, c], self.t[k + "down.sv_block"][j]
+            chan_k, block_k = k + "down.suh", k + "down.sv_block"
         else:
-            chan, block = self.t[k + f"{p}.svh"][j, c], self.t[k + f"{p}.su_block"][j]
+            chan_k, block_k = k + f"{p}.svh", k + f"{p}.su_block"
+        chan, block = self.t[chan_k][j, c], self.t[block_k][j]
         if verify:
             want = int(self.t[k + "checksum"][j, PROJS.index(p), h]) & (2 ** 64 - 1)
             got = xxh64(raw, chan, block, *extra)
             if got != want:
                 raise ValueError(f"layer {self.L} expert {e} {p} half {h} K{K}: checksum {got:#x}, expected {want:#x}")
+        if chan_k in self.qheal:
+            chan = self.qheal[chan_k][j, c]
+        if block_k in self.qheal:
+            block = self.qheal[block_k][j]
         raw, chan, block = raw.to(self.device), chan.to(self.device), block.float().to(self.device)
         if p == "down":
             T = tiles_in_major(raw, K, self.H, cb)
@@ -743,12 +756,21 @@ def dense_matrices(f, widths=None):
     return mats, owned
 
 
-def load_matrices(f, prefix, dtype, device, verify, raw=False, widths=None):
+def load_matrices(f, prefix, dtype, device, verify, raw=False, widths=None, qheal=None):
     """Every tensor of a dense or vocabulary file: matrices decoded (by their records), vectors as stored. widths:
     the manifest's `dense` entry for this file. With raw, FP8 32x32 block matrices come back as the source's
     (weight, scale), MXFP8 as (weight, scale) too, and BF16 as stored."""
     mats, owned = dense_matrices(f, widths)
     matrices = file_matrices(f)
+    qheal = qheal or {}
+    if qheal:
+        all_names = set(f.names())
+        eligible_scales = {n for _, _, data in mats.values() for s, n in data.items() if s in QHEAL_DENSE_SCALES}
+        for name in qheal:
+            if name not in all_names:
+                raise ValueError(f"qheal {name}: absent from {f.path}")
+            if name in owned and name not in eligible_scales:
+                raise ValueError(f"qheal {name}: not an eligible dense scale or vector in {f.path}")
     out = {}
     for m, (base, cb, data) in mats.items():
         rec = matrix_record(f, base, matrices)
@@ -758,6 +780,10 @@ def load_matrices(f, prefix, dtype, device, verify, raw=False, widths=None):
             want = [int(v) & (2 ** 64 - 1) for v in f.get(base + ".checksum")]
             if dense_checksums(rec, t) != want:
                 raise ValueError(f"{f.path}: {base} checksum mismatch")
+        if qheal:
+            for s, n in data.items():
+                if n in qheal:
+                    t[s] = _check_qheal_tensor(t[s], qheal[n], f"{f.path}:{n}")
         if raw and fmt in (FP8_B32, MXFP8):
             q, s = fp8_b32_rows(t, side) if fmt == FP8_B32 else (t["fp8"], t["e8m0"])
             out[prefix(m) + ".weight"] = q.view(torch.float8_e4m3fn)
@@ -768,7 +794,10 @@ def load_matrices(f, prefix, dtype, device, verify, raw=False, widths=None):
             out[prefix(m) + ".weight"] = decode_dense(rec, t, device, cb).to(dtype).cpu()
     for n in f.names():
         if n not in owned:
-            out[prefix(n)] = f.get(n)
+            v = f.get(n)
+            if n in qheal:
+                v = _check_qheal_tensor(v, qheal[n], f"{f.path}:{n}")
+            out[prefix(n)] = v
     return out
 
 
@@ -819,34 +848,131 @@ def check_requires(manifest):
         raise ValueError(f"requires mixing {req['mixing']!r}, not one of {MIXING}")
 
 
+def _load_manifest_safetensors(path):
+    f = SafeFile(path)
+    fmt = f.meta.get("format")
+    if fmt != "exlr8-v4-manifest":
+        raise ValueError(f"{f.path}: format {fmt!r} is not 'exlr8-v4-manifest'")
+    raw = f.meta.get("manifest")
+    if not raw:
+        raise ValueError(f"{f.path}: safetensors manifest missing 'manifest' metadata")
+    m = json.loads(raw)
+    if not isinstance(m, dict):
+        raise ValueError(f"{f.path}: manifest metadata must decode to a JSON object")
+    if "name" in f.meta and "name" in m and f.meta["name"] != m["name"]:
+        raise ValueError(f"{f.path}: manifest name {f.meta['name']!r} != {m['name']!r}")
+    if "set_id" in f.meta and "set_id" in m and f.meta["set_id"] != m["set_id"]:
+        raise ValueError(f"{f.path}: manifest set_id {f.meta['set_id']!r} != {m['set_id']!r}")
+    check_requires(m)
+    m["_manifest_path"] = os.path.realpath(path)
+    return m
+
+
 def load_manifest(root, name):
+    """Load a release manifest by file path or variant name (supports both `.json` and single-file `.safetensors`
+    manifests per FORMAT.md "Manifest safetensors")."""
     if os.path.isfile(name):
         path = name
+    elif name.endswith((".json", ".safetensors")):
+        cand = os.path.join(root, "manifests", name)
+        path = cand if os.path.isfile(cand) else os.path.join(root, name)
     else:
-        fname = name if name.endswith(".json") else f"exlr8-manifest-{name}.json"
-        cand = os.path.join(root, "manifests", fname)
-        path = cand if os.path.isfile(cand) else os.path.join(root, fname)
+        found = []
+        for ext in (".safetensors", ".json"):
+            fname = f"exlr8-manifest-{name}{ext}"
+            for base in (os.path.join(root, "manifests"), root):
+                cand = os.path.join(base, fname)
+                if os.path.isfile(cand):
+                    found.append(cand)
+                    break
+        if len(found) > 1:
+            raise ValueError(f"ambiguous manifest {name!r}: found both {found[0]!r} and {found[1]!r}")
+        if not found:
+            raise FileNotFoundError(os.path.join(root, "manifests", f"exlr8-manifest-{name}.json"))
+        path = found[0]
+    if path.endswith(".safetensors"):
+        return _load_manifest_safetensors(path)
     with open(path) as f:
         m = json.load(f)
     check_requires(m)
     return m
 
 
+QHEAL_DENSE_SCALES = frozenset({"suh", "svh", "s4", "s8", "scale", "e8m0"})
+QHEAL_EXPERT_RE = re.compile(r"^(?:shared\.)?k\d+(?:p5)?\.(?:(?:gate|up)\.(?:su_block|svh)|down\.(?:sv_block|suh))$")
+QHEAL_SCOPE_RE = re.compile(r"^(?:(dense\.L\d{3}|experts\.L\d{3}|vocab)|(extra\.[^.]+))\.(.+)$")
+MANIFEST_SLICE_RE = re.compile(r"^slices\.tp(\d+)\.([^.]+)\.rank(\d+)\.(.+)$")
+
+
+def _check_qheal_tensor(base, ov, label):
+    if ov.dtype != base.dtype or ov.shape != base.shape:
+        raise ValueError(f"qheal {label}: expected {base.dtype} {list(base.shape)}, got {ov.dtype} {list(ov.shape)}")
+    if ov.is_floating_point() and not torch.isfinite(ov).all():
+        raise ValueError(f"qheal {label}: non-finite values")
+    return ov
+
+
+def load_qheal(root, manifest):
+    """Per-manifest qheal side-vector and norm overrides from a safetensors manifest (FORMAT.md "Manifest safetensors"),
+    keyed by {scope: {stored_name: tensor}} where scope is `dense.Lnnn`, `vocab`, `extra.NAME`, or `experts.Lnnn`."""
+    path = manifest.get("_manifest_path") if manifest else None
+    if not path:
+        return {}
+    f = SafeFile(path)
+    fmt = f.meta.get("format")
+    if fmt != "exlr8-v4-manifest":
+        raise ValueError(f"{f.path}: format {fmt!r} is not 'exlr8-v4-manifest'")
+    out = {}
+    for full_name in f.names():
+        if MANIFEST_SLICE_RE.match(full_name):
+            continue
+        m = QHEAL_SCOPE_RE.match(full_name)
+        if not m:
+            raise ValueError(f"{f.path}: invalid manifest tensor namespace {full_name!r}")
+        scope = m.group(1) or m.group(2)
+        stored = m.group(3)
+        t = f.get(full_name)
+        if t.is_floating_point() and not torch.isfinite(t).all():
+            raise ValueError(f"{f.path}: qheal {full_name} has non-finite values")
+        out.setdefault(scope, {})[stored] = t
+    return out
+
+
+def load_manifest_slices(manifest, tp, store, rank):
+    """Optional bundled TP index slice tensors for `(tp, store, rank)` stored inside a safetensors manifest under
+    `slices.tp{tp}.{store}.rank{rank}.<tensor>` (FORMAT.md "Manifest safetensors"). Returns `{}` if none."""
+    path = manifest.get("_manifest_path") if manifest else None
+    if not path:
+        return {}
+    f = SafeFile(path)
+    prefix = f"slices.tp{int(tp)}.{store}.rank{int(rank)}."
+    out = {}
+    for full_name in f.names():
+        if not full_name.startswith(prefix):
+            continue
+        t = f.get(full_name)
+        if t.is_floating_point() and not torch.isfinite(t).all():
+            raise ValueError(f"{f.path}: slice {full_name} has non-finite values")
+        out[full_name[len(prefix):]] = t
+    return out
+
+
 def load_layer(root, manifest, L, dtype=torch.bfloat16, device="cpu", verify=False, raw=False):
     """Every tensor of layer L under its HF names; experts at the manifest's widths. With raw, experts in a native
     store come back as the source's (weight, scale)."""
+    qheal = load_qheal(root, manifest)
     f = SafeFile(os.path.join(root, "dense", f"exlr8-dense-{L:03d}.safetensors"))
     pre = f.meta.get("hf_prefix") or f"{f.meta.get('tensor_prefix', GLM53['tensor_prefix'])}{L}."
     widths = manifest.get("dense", {}).get(str(L))
-    out = load_matrices(f, lambda n: pre + n, dtype, device, verify, raw, widths)
+    out = load_matrices(f, lambda n: pre + n, dtype, device, verify, raw, widths, qheal=qheal.get(f"dense.L{L:03d}"))
     m = manifest["layers"].get(str(L))
     if m is None:                    # a dense MLP layer: no experts
         return out
-    x = ExpertLayer(root, L, device)
+    x = ExpertLayer(root, L, device, qheal=qheal.get(f"experts.L{L:03d}"))
     names = x.m["expert_names"]
 
     def put(e, p, width, name):
-        store = width if isinstance(width, str) else width[0] if len(set(width)) == 1 else None
+        store = width if isinstance(width, str) else width[0] if isinstance(width, list) and len(set(width)) == 1 else None
         if raw and isinstance(store, str):
             out[name + ".weight"], out[name + ".scale"] = x.native_projection(e, p, store, verify)
         else:
@@ -891,7 +1017,7 @@ def _dense_prefix(f):
     return groups[group].format(L=int(f.meta["layer"]))
 
 
-def load_vocab(root, dtype=torch.bfloat16, device="cpu", verify=False, raw=False):
+def load_vocab(root, dtype=torch.bfloat16, device="cpu", verify=False, raw=False, manifest=None):
     path = os.path.join(root, "dense", "exlr8-vocab.safetensors")
     if not os.path.isfile(path):
         alt = os.path.join(root, "exlr8-vocab.safetensors")
@@ -900,7 +1026,8 @@ def load_vocab(root, dtype=torch.bfloat16, device="cpu", verify=False, raw=False
     f = SafeFile(path)
     check_format(f)
     names = _vocab_names(f)
-    return load_matrices(f, lambda n: names.get(n, n), dtype, device, verify, raw)
+    qheal = load_qheal(root, manifest).get("vocab") if manifest else None
+    return load_matrices(f, lambda n: names.get(n, n), dtype, device, verify, raw, qheal=qheal)
 
 
 def _discover_dense_files(root):
