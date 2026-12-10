@@ -55,22 +55,23 @@ class PyTorchMT19937:
         return y & 0xFFFFFFFF
 
     def normal_signs(self, count: int) -> np.ndarray:
-        """Draw `count` standard normals via normal_fill_16 and map v < 0 ? -1 : +1 (int8)."""
+        """Draw `count` standard normals via normal_fill_16 in float32 and map v < 0 ? -1 : +1 (int8)."""
         if count <= 0 or count % 16 != 0:
             raise ValueError(f"sign count must be a positive multiple of 16, got {count}")
-        out = np.empty(count, dtype=np.int8)
-        scale = 1.0 / (1 << 24)
-        two_pi = 2.0 * math.pi
-        for base in range(0, count, 16):
-            u = [(self.next_u32() & 0xFFFFFF) * scale for _ in range(16)]
-            for j in range(8):
-                u1 = 1.0 - u[j]
-                u2 = u[j + 8]
-                radius = math.sqrt(-2.0 * math.log(u1))
-                theta = two_pi * u2
-                out[base + j] = -1 if (radius * math.cos(theta)) < 0.0 else 1
-                out[base + j + 8] = -1 if (radius * math.sin(theta)) < 0.0 else 1
-        return out
+        raw = np.fromiter((self.next_u32() & 0xFFFFFF for _ in range(count)), dtype=np.uint32, count=count)
+        u = (raw.astype(np.float32) * np.float32(1.0 / (1 << 24))).reshape(-1, 16)
+        u1 = np.float32(1.0) - u[:, :8]
+        u2 = u[:, 8:]
+        # Compute radius and theta in float32 so boundary u2 values (0.25, 0.5, 0.75)
+        # match PyTorch CPU normal_fill_16<float> bit-for-bit.
+        radius = np.sqrt(np.float32(-2.0) * np.log(u1))
+        theta = np.float32(2.0 * math.pi) * u2
+        v0 = radius * np.cos(theta)
+        v1 = radius * np.sin(theta)
+        out = np.empty((u.shape[0], 16), dtype=np.int8)
+        out[:, :8] = np.where(v0 < np.float32(0.0), np.int8(-1), np.int8(1))
+        out[:, 8:] = np.where(v1 < np.float32(0.0), np.int8(-1), np.int8(1))
+        return out.reshape(count)
 
 
 def layer_signs(layer: int, hidden_size: int) -> tuple[np.ndarray, np.ndarray]:

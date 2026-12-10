@@ -18,7 +18,7 @@ This repository provides two AMD ROCm / HIP components built to match the exact 
 - **Linear Algebra (`cuBLAS`/`cuSOLVER` → `hipBLAS`/`hipSOLVER`)**:
   - Hessian Cholesky damping (`hipsolverSpotrf`), block-16 triangular solves (`hipblasStrsm`), and LDLQ error-feedback matrix updates (`hipblasSgemm`) run in FP32 accumulation (`f32`) with automatic damping retry on near-singular Hessians.
 - **Supported Campfire Codebooks**:
-  - Advertises only codebooks implemented bit-exact by the worker (`mcg`, `mul1`, `pmcgx`, `pmul1x`, `pmul1x-f16`), so Campfire routes only compatible layers to this worker.
+  - Defaults to advertising the three `PIECE.md`-specified codebooks (`mcg`, `mul1`, `pmcgx`), so Campfire routes only compatible layers to this worker. (`pmul1x` and `-f16` codecs are also implemented bit-exact for `FORMAT.md` verification and explicit `--codebooks` overrides.)
 
 ---
 
@@ -48,7 +48,8 @@ To build `kernels/exlr8_hip` directly on a ROCm host or inside a ROCm dev contai
 
 ```sh
 cmake -S kernels/exlr8_hip -B kernels/exlr8_hip/build \
-  -DCMAKE_HIP_COMPILER=/opt/rocm/bin/hipcc \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
   -DEXLR8_ROCM=ON \
   -DEXLR8_HIP_ARCHS="gfx1201"
 cmake --build kernels/exlr8_hip/build -j 6
@@ -76,11 +77,14 @@ install -m 0600 /dev/null /path/to/campfire.key
 
 ### Multi-GPU Desktop / Display-Safe Pinning
 
-On hosts with both a display GPU (e.g. `renderD128`) and a headless compute GPU (e.g. `renderD129`), **never** pass `--device /dev/dri` wholesale. Pin strictly to `/dev/kfd` and the specific compute render node, omit `--group-add render` if the container image lacks a `render` group, and limit CPU cores if sharing the host:
+On hosts with both a display GPU (e.g. `renderD128`) and a headless compute GPU (e.g. `renderD129`), **never** pass `--device /dev/dri` wholesale. Pin strictly to `/dev/kfd` and the specific compute render node, pass numeric host device GIDs via `stat -c '%g'` (so container `/etc/group` mismatches cannot block device access), enable `--security-opt seccomp=unconfined` for ROCm KFD ioctls, and limit CPU cores if sharing the host:
 
 ```sh
 docker run --rm -it \
   --user "$(id -u):$(id -g)" \
+  --group-add "$(stat -c '%g' /dev/kfd)" \
+  --group-add "$(stat -c '%g' /dev/dri/renderD129)" \
+  --security-opt seccomp=unconfined \
   --device /dev/kfd \
   --device /dev/dri/renderD129 \
   -e HIP_VISIBLE_DEVICES=0 \
@@ -99,11 +103,14 @@ docker run --rm -it \
 
 ### Using a Local BF16 Checkpoint (`--bf16`)
 
-If the reference checkpoint is already on local disk (verifies `weights_id = sha256(config.json || model.safetensors.index.json)` and seeks only the claimed expert's tensors):
+If the reference checkpoint is already on local disk (verifies `weights_id = sha256(config.json || model.safetensors.index.json)` and seeks only the claimed expert's tensors, including standard Hugging Face hub-cache symlinks into `blobs/`):
 
 ```sh
 docker run --rm -it \
   --user "$(id -u):$(id -g)" \
+  --group-add "$(stat -c '%g' /dev/kfd)" \
+  --group-add "$(stat -c '%g' /dev/dri/renderD129)" \
+  --security-opt seccomp=unconfined \
   --device /dev/kfd \
   --device /dev/dri/renderD129 \
   -e HIP_VISIBLE_DEVICES=0 \
@@ -142,6 +149,18 @@ exlr8-rocm-worker \
 - Enforces strict origin binding: `Authorization` and `X-Protocol-Version` are never sent to external presigned S3 upload URLs or across HTTP redirects.
 - Blocks unsafe `Content-Disposition` filenames containing `/` or `..`, non-HTTPS endpoints, and link-local/private SSRF targets.
 - Installs `SIGINT` and `SIGTERM` handlers so active claims are released promptly via `DELETE /api/claims/{job}/{layer}/{expert}` before exit.
+
+---
+
+## Verification Status
+
+### CPU-Verified
+- **Native C++17 encoder library (`libexlr8_cpu_enc.so`, sharing `kernels/exlr8_hip/exlr8_enc_common.h`)**: compiled cleanly with `-Wall -Wextra -Werror` under both GCC and Clang.
+- **Codec & numerical parity**: all 36 `FORMAT.md` tile SHA-256 vectors, whole-table SHA-256 vectors, exhaustive 65,536-pattern OCP FP8 E4M3FN rounding, PyTorch `MT19937` float32 sign generation, tail-biting ring closure, block-16 Cholesky LDLQ, smooth Hessian shrinkage, and wrapped-diagonal scale search verified on both native C++ and pure-NumPy backends.
+- **Format, protocol & security**: `PIECE.md` / `HESSIAN.md` JSON schemas, pre-upload decode + error parity checks, `exlr8writer` interop, mocked Campfire OpenAPI v1 flows (direct PUT, raw `http.client` presigned S3 PUT, idempotent retries, double-signal `ClaimGuard` cleanup, `503` DELETE tracking), `O_NOFOLLOW`/`fstat` key custody, and shared SSRF / redirect guards verified.
+
+### Pending Containerized `gfx1201` Hardware Verification
+- **ROCm 7.2 HIP compilation & on-GPU execution**: building `Dockerfile.rocm` (`-DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++`, `-DEXLR8_ROCM=ON`, `AMDGPU_TARGETS=gfx1201`), running `libexlr8_rocm_enc.so` (`viterbi_hip.hip` + `hipBLAS`/`hipSOLVER`), and running `kernel-builder` PyTorch ROCm tests for `kernels/exlr8_hip/exlr8.hip` on live `gfx1201` hardware are pending containerized ROCm 7.2 GPU execution.
 
 ---
 

@@ -237,6 +237,7 @@ void decode(torch::Tensor &out, torch::Tensor const &codes, int64_t k2, int64_t 
   const int64_t k16 = codes.size(0), n16 = codes.size(1), tiles = k16 * n16;
   TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == at::ScalarType::Float,
               "exlr8: out must be a contiguous float32 GPU tensor");
+  TORCH_CHECK(out.device() == codes.device(), "exlr8: out and codes must reside on the same GPU device");
   TORCH_CHECK(out.numel() == tiles * 256 && out.size(-1) == 16 * n16, "exlr8: out must be [16 k16, 16 c16]");
   if (tiles == 0) return;
   const c10::OptionalDeviceGuard guard(device_of(codes));
@@ -247,7 +248,7 @@ void decode(torch::Tensor &out, torch::Tensor const &codes, int64_t k2, int64_t 
     hipLaunchKernelGGL((decode_kernel<decltype(k2c)::value, decltype(cbc)::value>), dim3(grid), dim3(32 * SUBWARPS), 0,
                        stream, out.data_ptr<float>(), c, tiles, static_cast<int>(n16));
   });
-  C10_HIP_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void matvec(torch::Tensor &out, torch::Tensor const &x, torch::Tensor const &codes, int64_t k2, int64_t codebook) {
@@ -255,17 +256,19 @@ void matvec(torch::Tensor &out, torch::Tensor const &x, torch::Tensor const &cod
   const int64_t k16 = codes.size(0), n16 = codes.size(1);
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == at::ScalarType::Float && x.dim() == 2,
               "exlr8: x must be a contiguous float32 GPU matrix");
+  TORCH_CHECK(x.device() == codes.device(), "exlr8: x and codes must reside on the same GPU device");
   TORCH_CHECK(x.size(1) == 16 * k16, "exlr8: x has ", x.size(1), " columns, codes expect ", 16 * k16);
   const int64_t M = x.size(0);
   TORCH_CHECK(M >= 1 && M <= MAX_M, "exlr8: matvec takes 1 to ", MAX_M, " rows, got ", M);
   TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == at::ScalarType::Float &&
                   out.dim() == 2 && out.size(0) == M && out.size(1) == 16 * n16,
               "exlr8: out must be a contiguous float32 [M, 16 c16] GPU tensor");
-  if (k16 == 0 || n16 == 0) return;
+  TORCH_CHECK(out.device() == codes.device(), "exlr8: out and codes must reside on the same GPU device");
   const c10::OptionalDeviceGuard guard(device_of(codes));
-  const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
   out.zero_();
-  const int cus = at::hip::getCurrentDeviceProperties()->multiProcessorCount;
+  if (k16 == 0 || n16 == 0) return;
+  const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+  const int cus = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   int64_t splits = (16 * cus + n16 - 1) / n16;
   splits = std::max<int64_t>(1, std::min<int64_t>(splits, (k16 + SUBWARPS - 1) / SUBWARPS));
   const int kchunk = static_cast<int>((k16 + splits - 1) / splits);
@@ -277,15 +280,16 @@ void matvec(torch::Tensor &out, torch::Tensor const &x, torch::Tensor const &cod
                        stream, out.data_ptr<float>(), x.data_ptr<float>(), c, static_cast<int>(M),
                        static_cast<int>(k16), static_cast<int>(n16), kchunk);
   });
-  C10_HIP_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void had128(torch::Tensor &out, torch::Tensor const &x, std::optional<torch::Tensor> const &pre,
             std::optional<torch::Tensor> const &post) {
-  TORCH_CHECK(x.is_cuda() && x.is_contiguous(), "exlr8: x must be a contiguous GPU tensor");
+  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() >= 1, "exlr8: x must be a contiguous GPU tensor");
   TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == at::ScalarType::Float &&
                   out.sizes() == x.sizes(),
               "exlr8: out must be a contiguous float32 GPU tensor shaped like x");
+  TORCH_CHECK(out.device() == x.device(), "exlr8: out and x must reside on the same GPU device");
   const int64_t n = x.size(-1);
   TORCH_CHECK(n % 128 == 0, "exlr8: the last dimension must be a multiple of 128, got ", n);
   for (auto const *s : {&pre, &post}) {
@@ -293,6 +297,7 @@ void had128(torch::Tensor &out, torch::Tensor const &x, std::optional<torch::Ten
       TORCH_CHECK((*s)->is_cuda() && (*s)->is_contiguous() && (*s)->scalar_type() == at::ScalarType::Float &&
                       (*s)->numel() == n,
                   "exlr8: scales must be contiguous float32 GPU vectors of length ", n);
+      TORCH_CHECK((*s)->device() == x.device(), "exlr8: scales must reside on the same GPU device as x");
     }
   }
   const int64_t blocks = x.numel() / 128;
@@ -318,5 +323,5 @@ void had128(torch::Tensor &out, torch::Tensor const &x, std::optional<torch::Ten
     default:
       TORCH_CHECK(false, "exlr8: had128 takes float32, float16 or bfloat16, got ", x.scalar_type());
   }
-  C10_HIP_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

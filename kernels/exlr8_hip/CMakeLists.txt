@@ -21,6 +21,7 @@ if(EXLR8_ROCM)
   set(CMAKE_HIP_STANDARD 17)
   set(CMAKE_HIP_STANDARD_REQUIRED ON)
 
+  list(APPEND CMAKE_PREFIX_PATH "$ENV{ROCM_PATH}" "/opt/rocm")
   find_package(hip REQUIRED)
   find_package(hipblas REQUIRED)
   find_package(hipsolver REQUIRED)

@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+build/
+kernels/exlr8_hip/build/

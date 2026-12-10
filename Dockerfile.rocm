@@ -9,7 +9,9 @@ FROM ${ROCM_BASE}
 
 ARG AMDGPU_TARGETS="gfx1201"
 ARG BUILD_JOBS="6"
-ARG ENCODER_COMMIT="0000000-unchecked"
+# Pass --build-arg ENCODER_COMMIT="$(git rev-parse --short=12 HEAD)" at build time
+# or pass --encoder-commit at runtime (no fake placeholder fallback).
+ARG ENCODER_COMMIT=""
 
 ENV DEBIAN_FRONTEND=noninteractive \
     ROCM_PATH=/opt/rocm \
@@ -43,7 +45,8 @@ COPY schemas ./schemas
 # reference encoder (libexlr8_cpu_enc.so) sharing exlr8_enc_common.h.
 RUN cmake -S kernels/exlr8_hip -B /tmp/build-exlr8-hip \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_HIP_COMPILER=/opt/rocm/bin/hipcc \
+        -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+        -DCMAKE_PREFIX_PATH=/opt/rocm \
         -DEXLR8_ROCM=ON \
         -DEXLR8_BUILD_CPU=ON \
         -DEXLR8_HIP_ARCHS="${AMDGPU_TARGETS}" \

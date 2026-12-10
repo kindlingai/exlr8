@@ -22,4 +22,4 @@ src = ["exlr8_cuda/exlr8.cu"]
 [kernel.exlr8_rocm]
 language = "cpp-rocm"
 depends = ["torch"]
-src = ["exlr8_hip/exlr8.hip"]
+src = ["exlr8_hip/exlr8.hip", "exlr8_hip/exlr8_enc_common.h"]

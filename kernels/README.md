@@ -1,9 +1,12 @@
 # exlr8 kernels
 
-CUDA kernels for [exlr8](../FORMAT.md) trellis-coded weights, packaged for Hugging Face's
+CUDA and AMD ROCm (HIP) kernels for [exlr8](../FORMAT.md) trellis-coded weights, packaged for Hugging Face's
 [kernel-builder](https://huggingface.co/docs/kernels). They were written from FORMAT.md and support every codebook
 and width the format defines: mcg, mul1, pmcgx and pmul1x, their `-f16` forms, K1-K5 (K6 for `-f16`), and the half
 widths of the pair codebooks.
+
+- **CUDA (`exlr8_cuda/exlr8.cu`)**: NVIDIA GPU backend (`language = "cpp-cuda"`).
+- **ROCm (`exlr8_hip/exlr8.hip`, `exlr8_hip/exlr8_enc_common.h`)**: AMD GPU backend (`language = "cpp-rocm"`) supporting both wave32 (RDNA4 `gfx1201`, RDNA3 `gfx1100`) and wave64 (CDNA `gfx942`, `gfx90a`) with shared software OCP FP8 E4M3FN rounding. See [`docs/ROCM.md`](../docs/ROCM.md) for standalone ROCm encoder build details and verification status.
 
 ## Ops
 

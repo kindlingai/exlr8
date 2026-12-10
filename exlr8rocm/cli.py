@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
+import secrets
 import subprocess
 import sys
 import time
@@ -18,6 +20,7 @@ from .campfire import (
     NoOpenSlotsError,
     ProtocolMismatchError,
     SecretKey,
+    atomic_write_bytes,
     load_key_file,
 )
 from .codebook import SUPPORTED_CAMPFIRE_CODEBOOKS
@@ -28,30 +31,54 @@ from .piece import ENCODER_ID_RE, build_piece, parse_encode_args, verify_piece_b
 from .weights import ExpertWeightsProvider, LocalCheckpointWeights, RemoteHFWeights
 
 LOG = logging.getLogger("exlr8rocm")
+_SAFE_JOB_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def detect_encoder_commit(explicit: str | None = None) -> str:
-    """Resolve a clean 7-40 lowercase hex git commit for Campfire (never `-dirty`)."""
-    candidate = explicit if explicit is not None else os.environ.get("EXLR8_ENCODER_COMMIT")
+def sanitize_job_name(job: str) -> str:
+    """Validate claim.job before using it in local output filenames."""
+    if not job or not _SAFE_JOB_RE.fullmatch(job) or ".." in job or job in (".", ".."):
+        raise ValueError(f"unsafe claim.job value for output filename: {job!r}")
+    return job
+
+
+def detect_encoder_commit(explicit: str | None = None, *, repo_root: str | Path | None = None) -> str:
+    """Resolve a clean 7-40 lowercase hex git commit for Campfire (refuses dirty trees and missing git)."""
+    env_commit = os.environ.get("EXLR8_ENCODER_COMMIT")
+    candidate = explicit if explicit is not None else (env_commit if env_commit else None)
     if candidate is not None:
         if not ENCODER_ID_RE.fullmatch(candidate):
             raise ValueError(
                 f"encoder commit {candidate!r} must match ^[0-9a-f]{{7,40}}(-unchecked)?$ (no -dirty suffix)"
             )
         return candidate
+
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parent.parent
     try:
-        repo_root = Path(__file__).resolve().parent.parent
         sha = subprocess.check_output(
             ["git", "rev-parse", "--short=12", "HEAD"],
-            cwd=str(repo_root),
+            cwd=str(root),
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
-        if ENCODER_ID_RE.fullmatch(sha):
-            return sha
-    except Exception:
-        pass
-    return "0000000-unchecked"
+        dirty_status = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=str(root),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except Exception as exc:
+        raise ValueError(
+            "cannot determine git commit outside a clean git checkout; "
+            "pass --encoder-commit <7-40 lowercase hex> or set EXLR8_ENCODER_COMMIT"
+        ) from exc
+
+    if dirty_status:
+        raise ValueError(
+            f"git working tree is dirty ({sha}-dirty); commit tracked changes or pass explicit --encoder-commit"
+        )
+    if not ENCODER_ID_RE.fullmatch(sha):
+        raise ValueError(f"invalid git commit id {sha!r}")
+    return sha
 
 
 def build_encode_config_from_claim(
@@ -156,7 +183,7 @@ def process_claim(
     slot = encode_slot(weights_hf, enc_cfg, expert_hess=expert_hess, shared_hess=shared_hess, backend=backend)
     piece_bytes = build_piece(slot, claim_args=claim.encode.args)
 
-    # Self-verify every PIECE.md invariant before transmitting a single byte.
+    # Self-verify every PIECE.md invariant (including full decode + error parity) before transmitting a single byte.
     verify_piece_bytes(
         piece_bytes,
         expected_layer=claim.layer,
@@ -174,13 +201,16 @@ def process_claim(
         intermediate_size=enc_cfg.intermediate_size,
         gated=enc_cfg.gated,
         check_signs=True,
+        weights_hf=weights_hf,
+        hessians=slot.hessians,
     )
 
     if output_dir is not None:
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
+        safe_job = sanitize_job_name(claim.job)
         suffix = "shared" if claim.shared else f"e{claim.expert:03d}"
-        (out_root / f"piece-{claim.job}-L{claim.layer:03d}-{suffix}.safetensors").write_bytes(piece_bytes)
+        atomic_write_bytes(out_root / f"piece-{safe_job}-L{claim.layer:03d}-{suffix}.safetensors", piece_bytes)
 
     if dry_run:
         return {
@@ -291,6 +321,11 @@ def run_worker(args: argparse.Namespace) -> int:
     encoder_commit = detect_encoder_commit(args.encoder_commit)
     advertised_codebooks = [cb.strip() for cb in args.codebooks.split(",") if cb.strip()]
     backend = load_backend(args.backend)
+    if args.backend == "auto" and not args.dry_run and backend.info.backend != "rocm":
+        raise RuntimeError(
+            f"ROCm GPU backend unavailable on --backend auto (resolved {backend.info.backend!r}); "
+            "refusing silent CPU fallback for Campfire uploads (pass --backend cpu explicitly or --dry-run)"
+        )
     LOG.info(
         "backend=%s device=%s arch=%s warp_size=%d codebooks=%s",
         backend.info.backend,
@@ -318,26 +353,35 @@ def run_worker(args: argparse.Namespace) -> int:
 
         processed = 0
         while not guard.stop_event.is_set():
+            req_token = secrets.token_urlsafe(18)
+            guard.register_pending_request(req_token)
             try:
-                claims = client.create_claim(
-                    encoder=encoder_commit,
-                    encoding=int(args.encoding),
-                    codebooks=advertised_codebooks,
-                    job=args.job,
-                    weights=local_weights_ids if args.job is None else None,
-                    layer=args.layer,
-                    expert=args.expert,
-                    count=args.count,
-                )
+                with guard.defer_signals():
+                    claims = client.create_claim(
+                        encoder=encoder_commit,
+                        encoding=int(args.encoding),
+                        codebooks=advertised_codebooks,
+                        job=args.job,
+                        weights=local_weights_ids if args.job is None else None,
+                        layer=args.layer,
+                        expert=args.expert,
+                        count=args.count,
+                        request_id=req_token,
+                    )
+                    for claim in claims:
+                        guard.register(claim)
+                    guard.clear_pending_request(req_token)
             except NoOpenSlotsError as exc:
+                guard.clear_pending_request(req_token)
                 LOG.info("no open slots available (%s)", exc)
                 if not args.watch:
                     return 0
                 guard.stop_event.wait(max(1.0, float(args.poll_interval)))
                 continue
-
-            for claim in claims:
-                guard.register(claim)
+            except CampfireError as exc:
+                if exc.status is not None and 400 <= exc.status < 500:
+                    guard.clear_pending_request(req_token)
+                raise
 
             for claim in claims:
                 if guard.stop_event.is_set():
@@ -383,9 +427,26 @@ def run_worker(args: argparse.Namespace) -> int:
                 except Exception:
                     try:
                         client.release_claim(claim.job, claim.layer, claim.expert)
-                    except Exception:
-                        pass
-                    guard.unregister(claim)
+                        guard.unregister(claim)
+                    except CampfireError as rel_exc:
+                        if rel_exc.status in (404, 410):
+                            guard.unregister(claim)
+                        else:
+                            LOG.warning(
+                                "failed to release claim %s/%d/%d after error (kept tracked): %s",
+                                claim.job,
+                                claim.layer,
+                                claim.expert,
+                                key.redact(str(rel_exc)),
+                            )
+                    except Exception as rel_exc:
+                        LOG.warning(
+                            "failed to release claim %s/%d/%d after error (kept tracked): %s",
+                            claim.job,
+                            claim.layer,
+                            claim.expert,
+                            key.redact(str(rel_exc)),
+                        )
                     raise
 
             if not args.watch:

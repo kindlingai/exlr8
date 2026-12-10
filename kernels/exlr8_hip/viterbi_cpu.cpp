@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -22,6 +23,8 @@
 namespace {
 
 constexpr float INF_COST = 1e30f;
+constexpr int32_t RC_BAD_ALLOC = -3001;
+constexpr int32_t RC_UNKNOWN_EXC = -3000;
 
 void pack_stream_bits(const std::vector<uint32_t> &states, int n_steps, int step_bits, int k2, int16_t *out_codes) {
   const int nw32 = 4 * k2;
@@ -516,230 +519,275 @@ bool cholesky_lower_f32(std::vector<float> &a, int dim) {
 extern "C" {
 
 int32_t exlr8_enc_backend_info(exlr8_backend_info_t *out_info) {
-  if (!out_info) return -1;
-  std::memset(out_info, 0, sizeof(*out_info));
-  std::snprintf(out_info->backend, sizeof(out_info->backend), "%s", "cpu");
-  std::snprintf(out_info->device, sizeof(out_info->device), "%s", "CPU reference");
-  std::snprintf(out_info->arch, sizeof(out_info->arch), "%s", "host");
-  out_info->warp_size = 0;
-  out_info->compute_units = 1;
-  return 0;
+  try {
+    if (!out_info) return -1;
+    std::memset(out_info, 0, sizeof(*out_info));
+    std::snprintf(out_info->backend, sizeof(out_info->backend), "%s", "cpu");
+    std::snprintf(out_info->device, sizeof(out_info->device), "%s", "CPU reference");
+    std::snprintf(out_info->arch, sizeof(out_info->arch), "%s", "host");
+    out_info->warp_size = 0;
+    out_info->compute_units = 1;
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return RC_BAD_ALLOC;
+  } catch (...) {
+    return RC_UNKNOWN_EXC;
+  }
 }
 
 int32_t exlr8_enc_decode_tiles(const uint8_t *codes, int32_t n_tiles, int32_t k2, int32_t codebook,
                                float *out_tiles) {
-  if (!codes || !out_tiles || n_tiles < 0 || !exlr8::width_valid(k2, codebook)) return -1;
-  if (n_tiles == 0) return 0;
-  const bool pair = exlr8::codebook_is_pair(codebook);
-  const int nw = 4 * k2;
-  const int total = 32 * nw;
-  const int width = pair ? 20 : 16;
-  const int step = pair ? k2 : (k2 / 2);
-  const int ns = pair ? 4 : 8;
+  try {
+    if (!codes || !out_tiles || n_tiles < 0 || !exlr8::width_valid(k2, codebook)) return -1;
+    if (n_tiles == 0) return 0;
+    const bool pair = exlr8::codebook_is_pair(codebook);
+    const int nw = 4 * k2;
+    const int total = 32 * nw;
+    const int width = pair ? 20 : 16;
+    const int step = pair ? k2 : (k2 / 2);
+    const int ns = pair ? 4 : 8;
 
-  std::vector<uint32_t> tile_words(static_cast<size_t>(nw));
-  for (int tile = 0; tile < n_tiles; ++tile) {
-    std::memcpy(tile_words.data(), codes + static_cast<size_t>(tile) * (16 * k2),
-                static_cast<size_t>(nw) * sizeof(uint32_t));
-    float *dst = out_tiles + static_cast<size_t>(tile) * 256u;
-    for (int lane = 0; lane < 32; ++lane) {
-      int first = (step * (ns * lane + 1) - width) % total;
-      if (first < 0) first += total;
-      const int a = first >> 5;
-      const int b0 = first & 31;
-      const uint32_t w0 = tile_words[static_cast<size_t>(a)];
-      const uint32_t w1 = tile_words[static_cast<size_t>((a + 1) % nw)];
-      const uint32_t w2 = tile_words[static_cast<size_t>((a + 2) % nw)];
-      float v[8];
-      for (int q = 0; q < ns; ++q) {
-        const int o = b0 + step * q;
-        const uint32_t hi = o < 32 ? w0 : (o < 64 ? w1 : w2);
-        const uint32_t lo = o < 32 ? w1 : (o < 64 ? w2 : 0u);
-        const uint32_t state = exlr8::funnelshift_l_u32(lo, hi, o & 31) >> (32 - width);
-        if (!pair) {
-          v[q] = exlr8::codebook_eval_single(state, codebook);
-        } else {
-          exlr8::codebook_eval_pair(state, codebook, v[2 * q], v[2 * q + 1]);
+    std::vector<uint32_t> tile_words(static_cast<size_t>(nw));
+    for (int tile = 0; tile < n_tiles; ++tile) {
+      std::memcpy(tile_words.data(), codes + static_cast<size_t>(tile) * static_cast<size_t>(16 * k2),
+                  static_cast<size_t>(nw) * sizeof(uint32_t));
+      float *dst = out_tiles + static_cast<size_t>(tile) * 256u;
+      for (int lane = 0; lane < 32; ++lane) {
+        int first = (step * (ns * lane + 1) - width) % total;
+        if (first < 0) first += total;
+        const int a = first >> 5;
+        const int b0 = first & 31;
+        const uint32_t w0 = tile_words[static_cast<size_t>(a)];
+        const uint32_t w1 = tile_words[static_cast<size_t>((a + 1) % nw)];
+        const uint32_t w2 = tile_words[static_cast<size_t>((a + 2) % nw)];
+        float v[8];
+        for (int q = 0; q < ns; ++q) {
+          const int o = b0 + step * q;
+          const uint32_t hi = o < 32 ? w0 : (o < 64 ? w1 : w2);
+          const uint32_t lo = o < 32 ? w1 : (o < 64 ? w2 : 0u);
+          const uint32_t state = exlr8::funnelshift_l_u32(lo, hi, o & 31) >> (32 - width);
+          if (!pair) {
+            v[q] = exlr8::codebook_eval_single(state, codebook);
+          } else {
+            exlr8::codebook_eval_pair(state, codebook, v[2 * q], v[2 * q + 1]);
+          }
+        }
+        for (int i = 0; i < 8; ++i) {
+          dst[exlr8::tile_perm_index(8 * lane + i)] = v[i];
         }
       }
-      for (int i = 0; i < 8; ++i) {
-        dst[exlr8::tile_perm_index(8 * lane + i)] = v[i];
-      }
     }
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return RC_BAD_ALLOC;
+  } catch (...) {
+    return RC_UNKNOWN_EXC;
   }
-  return 0;
 }
 
 int32_t exlr8_enc_hadamard_128(const float *x, int64_t rows, int64_t cols, const float *pre, const float *post,
                                float *out) {
-  if (!x || !out || rows < 0 || cols <= 0 || (cols % 128) != 0) return -1;
-  if (rows == 0) return 0;
-  float buf[128];
-  for (int64_t r = 0; r < rows; ++r) {
-    const float *xrow = x + r * cols;
-    float *orow = out + r * cols;
-    for (int64_t c0 = 0; c0 < cols; c0 += 128) {
-      for (int i = 0; i < 128; ++i) {
-        buf[i] = xrow[c0 + i] * (pre ? pre[c0 + i] : 1.0f);
-      }
-      for (int h = 1; h < 128; h <<= 1) {
-        for (int i = 0; i < 128; i += 2 * h) {
-          for (int j = 0; j < h; ++j) {
-            const float u = buf[i + j];
-            const float v = buf[i + j + h];
-            buf[i + j] = u + v;
-            buf[i + j + h] = u - v;
+  try {
+    if (!x || !out || rows < 0 || cols <= 0 || (cols % 128) != 0) return -1;
+    if (rows == 0) return 0;
+    float buf[128];
+    for (int64_t r = 0; r < rows; ++r) {
+      const float *xrow = x + r * cols;
+      float *orow = out + r * cols;
+      for (int64_t c0 = 0; c0 < cols; c0 += 128) {
+        for (int i = 0; i < 128; ++i) {
+          buf[i] = xrow[c0 + i] * (pre ? pre[c0 + i] : 1.0f);
+        }
+        for (int h = 1; h < 128; h <<= 1) {
+          for (int i = 0; i < 128; i += 2 * h) {
+            for (int j = 0; j < h; ++j) {
+              const float u = buf[i + j];
+              const float v = buf[i + j + h];
+              buf[i + j] = u + v;
+              buf[i + j + h] = u - v;
+            }
           }
         }
-      }
-      for (int i = 0; i < 128; ++i) {
-        orow[c0 + i] = buf[i] * exlr8::HAD128_SCALE * (post ? post[c0 + i] : 1.0f);
+        for (int i = 0; i < 128; ++i) {
+          orow[c0 + i] = buf[i] * exlr8::HAD128_SCALE * (post ? post[c0 + i] : 1.0f);
+        }
       }
     }
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return RC_BAD_ALLOC;
+  } catch (...) {
+    return RC_UNKNOWN_EXC;
   }
-  return 0;
 }
 
 int32_t exlr8_enc_encode_tiles(const float *target_tiles, int32_t n_tiles, int32_t k2, int32_t codebook,
                                const int32_t *refine_steps, int32_t n_refine, int32_t beam_width,
                                int16_t *out_codes, float *out_decoded, float *out_mse) {
-  if (!target_tiles || !out_codes || n_tiles < 0 || !exlr8::width_valid(k2, codebook)) return -1;
-  if (n_tiles == 0) return 0;
-  const bool pair = exlr8::codebook_is_pair(codebook);
-  Single16Scratch scratch;
-  if (!pair) scratch.prepare(codebook);
-  float stream_target[256];
-  for (int tile = 0; tile < n_tiles; ++tile) {
-    const float *in_tile = target_tiles + static_cast<size_t>(tile) * 256u;
-    for (int j = 0; j < 256; ++j) {
-      stream_target[j] = in_tile[exlr8::tile_perm_index(j)];
+  try {
+    if (!target_tiles || !out_codes || n_tiles < 0 || n_refine < 0 || (n_refine > 0 && !refine_steps) ||
+        !exlr8::width_valid(k2, codebook)) {
+      return -1;
     }
-    int16_t *dst_codes = out_codes + static_cast<size_t>(tile) * (8 * k2);
-    float *dst_dec = out_decoded ? (out_decoded + static_cast<size_t>(tile) * 256u) : nullptr;
-    float *dst_mse = out_mse ? (out_mse + tile) : nullptr;
-    if (!pair) {
-      encode_tile_single16(stream_target, k2, beam_width, scratch, dst_codes, dst_dec, dst_mse);
-    } else {
-      encode_tile_pair20(stream_target, k2, codebook, refine_steps, n_refine, beam_width, dst_codes, dst_dec, dst_mse);
+    if (n_tiles == 0) return 0;
+    const bool pair = exlr8::codebook_is_pair(codebook);
+    Single16Scratch scratch;
+    if (!pair) scratch.prepare(codebook);
+    float stream_target[256];
+    for (int tile = 0; tile < n_tiles; ++tile) {
+      const float *in_tile = target_tiles + static_cast<size_t>(tile) * 256u;
+      for (int j = 0; j < 256; ++j) {
+        stream_target[j] = in_tile[exlr8::tile_perm_index(j)];
+      }
+      int16_t *dst_codes = out_codes + static_cast<size_t>(tile) * static_cast<size_t>(8 * k2);
+      float *dst_dec = out_decoded ? (out_decoded + static_cast<size_t>(tile) * 256u) : nullptr;
+      float *dst_mse = out_mse ? (out_mse + tile) : nullptr;
+      if (!pair) {
+        encode_tile_single16(stream_target, k2, beam_width, scratch, dst_codes, dst_dec, dst_mse);
+      } else {
+        encode_tile_pair20(stream_target, k2, codebook, refine_steps, n_refine, beam_width, dst_codes, dst_dec,
+                           dst_mse);
+      }
     }
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return RC_BAD_ALLOC;
+  } catch (...) {
+    return RC_UNKNOWN_EXC;
   }
-  return 0;
 }
 
 int32_t exlr8_enc_cholesky_ldlq_factor(const float *h_in, int32_t dim, float sigma_init, float *out_l_tilde,
                                        float *out_sigma_used) {
-  if (!h_in || !out_l_tilde || dim <= 0 || (dim % 16) != 0) return -1;
-  double diag_sum = 0.0;
-  for (int i = 0; i < dim; ++i) diag_sum += static_cast<double>(h_in[static_cast<size_t>(i) * dim + i]);
-  const float diag_mean = static_cast<float>(diag_sum / static_cast<double>(dim));
-  if (!(diag_mean > 0.0f) || !std::isfinite(diag_mean)) {
-    std::memset(out_l_tilde, 0, static_cast<size_t>(dim) * dim * sizeof(float));
-    for (int i = 0; i < dim; ++i) out_l_tilde[static_cast<size_t>(i) * dim + i] = 1.0f;
-    if (out_sigma_used) *out_sigma_used = 0.0f;
-    return 0;
-  }
-
-  std::vector<float> l_mat(static_cast<size_t>(dim) * dim);
-  float sigma = (sigma_init >= 0.0f) ? sigma_init : 0.025f;
-  bool ok = false;
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    std::memcpy(l_mat.data(), h_in, l_mat.size() * sizeof(float));
-    const float damp = sigma * diag_mean;
-    for (int i = 0; i < dim; ++i) l_mat[static_cast<size_t>(i) * dim + i] += damp;
-    if (cholesky_lower_f32(l_mat, dim)) {
-      ok = true;
-      break;
+  try {
+    if (!h_in || !out_l_tilde || dim <= 0 || (dim % 16) != 0) return -1;
+    const size_t dim_sz = static_cast<size_t>(dim);
+    double diag_sum = 0.0;
+    for (size_t i = 0; i < dim_sz; ++i) {
+      const float dval = h_in[i * dim_sz + i];
+      if (!std::isfinite(dval)) return -2004;
+      diag_sum += static_cast<double>(dval);
     }
-    sigma = (sigma <= 0.0f) ? 1e-4f : sigma * 2.0f;
-  }
-  if (!ok) return -2003;
+    const float diag_mean = static_cast<float>(diag_sum / static_cast<double>(dim));
+    if (!(diag_mean > 0.0f) || !std::isfinite(diag_mean)) {
+      return -2004;
+    }
 
-  // Solve X * L_kk = L_below for each 16x16 lower-triangular diagonal block L_kk.
-  const int n_blocks = dim / 16;
-  for (int k = 0; k < n_blocks; ++k) {
-    const int col0 = 16 * k;
-    for (int row = col0 + 16; row < dim; ++row) {
-      float *x = l_mat.data() + static_cast<size_t>(row) * dim + col0;
-      for (int c = 15; c >= 0; --c) {
-        double s = static_cast<double>(x[c]);
-        for (int j = c + 1; j < 16; ++j) {
-          s -= static_cast<double>(x[j]) *
-               static_cast<double>(l_mat[static_cast<size_t>(col0 + j) * dim + (col0 + c)]);
+    std::vector<float> l_mat(dim_sz * dim_sz);
+    float sigma = (sigma_init >= 0.0f) ? sigma_init : 0.025f;
+    bool ok = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+      std::memcpy(l_mat.data(), h_in, l_mat.size() * sizeof(float));
+      const float damp = sigma * diag_mean;
+      for (size_t i = 0; i < dim_sz; ++i) l_mat[i * dim_sz + i] += damp;
+      if (cholesky_lower_f32(l_mat, dim)) {
+        ok = true;
+        break;
+      }
+      sigma = (sigma <= 0.0f) ? 1e-4f : sigma * 2.0f;
+    }
+    if (!ok) return -2003;
+
+    // Solve X * L_kk = L_below for each 16x16 lower-triangular diagonal block L_kk.
+    const int n_blocks = dim / 16;
+    for (int k = 0; k < n_blocks; ++k) {
+      const size_t col0 = static_cast<size_t>(k) * 16u;
+      for (size_t row = col0 + 16u; row < dim_sz; ++row) {
+        float *x = l_mat.data() + row * dim_sz + col0;
+        for (int c = 15; c >= 0; --c) {
+          double s = static_cast<double>(x[c]);
+          for (int j = c + 1; j < 16; ++j) {
+            s -= static_cast<double>(x[j]) *
+                 static_cast<double>(l_mat[(col0 + static_cast<size_t>(j)) * dim_sz + (col0 + static_cast<size_t>(c))]);
+          }
+          x[c] = static_cast<float>(
+              s / static_cast<double>(l_mat[(col0 + static_cast<size_t>(c)) * dim_sz + (col0 + static_cast<size_t>(c))]));
         }
-        x[c] = static_cast<float>(s / static_cast<double>(l_mat[static_cast<size_t>(col0 + c) * dim + (col0 + c)]));
+      }
+      for (size_t r = 0; r < 16u; ++r) {
+        for (size_t c = 0; c < 16u; ++c) {
+          l_mat[(col0 + r) * dim_sz + (col0 + c)] = (r == c) ? 1.0f : 0.0f;
+        }
       }
     }
-    for (int r = 0; r < 16; ++r) {
-      for (int c = 0; c < 16; ++c) {
-        l_mat[static_cast<size_t>(col0 + r) * dim + (col0 + c)] = (r == c) ? 1.0f : 0.0f;
-      }
-    }
+    std::memcpy(out_l_tilde, l_mat.data(), l_mat.size() * sizeof(float));
+    if (out_sigma_used) *out_sigma_used = sigma;
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return RC_BAD_ALLOC;
+  } catch (...) {
+    return RC_UNKNOWN_EXC;
   }
-  std::memcpy(out_l_tilde, l_mat.data(), l_mat.size() * sizeof(float));
-  if (out_sigma_used) *out_sigma_used = sigma;
-  return 0;
 }
 
 int32_t exlr8_enc_ldlq_quantize(const float *t_orig, const float *l_tilde, int32_t k_in, int32_t n_out,
                                 int32_t k2, int32_t codebook, const int32_t *refine_steps, int32_t n_refine,
                                 int32_t beam_width, int16_t *out_codes, float *out_t_hat) {
-  if (!t_orig || !out_codes || !out_t_hat || k_in <= 0 || n_out <= 0 || (k_in % 16) != 0 || (n_out % 16) != 0 ||
-      !exlr8::width_valid(k2, codebook)) {
-    return -1;
-  }
-
-  const int n_row_blocks = k_in / 16;
-  const int n_col_blocks = n_out / 16;
-  const int words_per_tile = 8 * k2;
-  std::vector<float> t_eff(t_orig, t_orig + static_cast<size_t>(k_in) * n_out);
-  std::vector<float> block_tiles(static_cast<size_t>(n_col_blocks) * 256u);
-  std::vector<float> decoded_tiles(static_cast<size_t>(n_col_blocks) * 256u);
-  std::vector<float> delta_block(static_cast<size_t>(16) * n_out);
-
-  for (int blk = n_row_blocks - 1; blk >= 0; --blk) {
-    const int row0 = 16 * blk;
-    for (int cblk = 0; cblk < n_col_blocks; ++cblk) {
-      const int col0 = 16 * cblk;
-      float *dst = block_tiles.data() + static_cast<size_t>(cblk) * 256u;
-      for (int r = 0; r < 16; ++r) {
-        std::memcpy(dst + r * 16, t_eff.data() + static_cast<size_t>(row0 + r) * n_out + col0, 16 * sizeof(float));
-      }
+  try {
+    if (!t_orig || !out_codes || !out_t_hat || k_in <= 0 || n_out <= 0 || (k_in % 16) != 0 || (n_out % 16) != 0 ||
+        n_refine < 0 || (n_refine > 0 && !refine_steps) || !exlr8::width_valid(k2, codebook)) {
+      return -1;
     }
 
-    int16_t *dst_codes = out_codes + static_cast<size_t>(blk) * n_col_blocks * words_per_tile;
-    int32_t rc = exlr8_enc_encode_tiles(block_tiles.data(), n_col_blocks, k2, codebook, refine_steps, n_refine,
-                                        beam_width, dst_codes, decoded_tiles.data(), nullptr);
-    if (rc != 0) return rc;
+    const int n_row_blocks = k_in / 16;
+    const int n_col_blocks = n_out / 16;
+    const size_t k_in_sz = static_cast<size_t>(k_in);
+    const size_t n_out_sz = static_cast<size_t>(n_out);
+    const size_t words_per_tile = static_cast<size_t>(8 * k2);
+    std::vector<float> t_eff(t_orig, t_orig + k_in_sz * n_out_sz);
+    std::vector<float> block_tiles(static_cast<size_t>(n_col_blocks) * 256u);
+    std::vector<float> decoded_tiles(static_cast<size_t>(n_col_blocks) * 256u);
+    std::vector<float> delta_block(16u * n_out_sz);
 
-    for (int cblk = 0; cblk < n_col_blocks; ++cblk) {
-      const int col0 = 16 * cblk;
-      const float *src = decoded_tiles.data() + static_cast<size_t>(cblk) * 256u;
-      for (int r = 0; r < 16; ++r) {
-        float *hat_row = out_t_hat + static_cast<size_t>(row0 + r) * n_out + col0;
-        const float *orig_row = t_orig + static_cast<size_t>(row0 + r) * n_out + col0;
-        float *delta_row = delta_block.data() + static_cast<size_t>(r) * n_out + col0;
-        for (int c = 0; c < 16; ++c) {
-          hat_row[c] = src[r * 16 + c];
-          delta_row[c] = orig_row[c] - hat_row[c];
+    for (int blk = n_row_blocks - 1; blk >= 0; --blk) {
+      const size_t row0 = static_cast<size_t>(blk) * 16u;
+      for (int cblk = 0; cblk < n_col_blocks; ++cblk) {
+        const size_t col0 = static_cast<size_t>(cblk) * 16u;
+        float *dst = block_tiles.data() + static_cast<size_t>(cblk) * 256u;
+        for (size_t r = 0; r < 16u; ++r) {
+          std::memcpy(dst + r * 16u, t_eff.data() + (row0 + r) * n_out_sz + col0, 16u * sizeof(float));
         }
       }
-    }
 
-    if (l_tilde != nullptr && row0 > 0) {
-      for (int r = 0; r < row0; ++r) {
-        float *eff_row = t_eff.data() + static_cast<size_t>(r) * n_out;
-        for (int s = 0; s < 16; ++s) {
-          const float coeff = l_tilde[static_cast<size_t>(row0 + s) * k_in + r];
-          if (coeff == 0.0f) continue;
-          const float *delta_row = delta_block.data() + static_cast<size_t>(s) * n_out;
-          for (int c = 0; c < n_out; ++c) {
-            eff_row[c] += coeff * delta_row[c];
+      int16_t *dst_codes = out_codes + static_cast<size_t>(blk) * static_cast<size_t>(n_col_blocks) * words_per_tile;
+      int32_t rc = exlr8_enc_encode_tiles(block_tiles.data(), n_col_blocks, k2, codebook, refine_steps, n_refine,
+                                          beam_width, dst_codes, decoded_tiles.data(), nullptr);
+      if (rc != 0) return rc;
+
+      for (int cblk = 0; cblk < n_col_blocks; ++cblk) {
+        const size_t col0 = static_cast<size_t>(cblk) * 16u;
+        const float *src = decoded_tiles.data() + static_cast<size_t>(cblk) * 256u;
+        for (size_t r = 0; r < 16u; ++r) {
+          float *hat_row = out_t_hat + (row0 + r) * n_out_sz + col0;
+          const float *orig_row = t_orig + (row0 + r) * n_out_sz + col0;
+          float *delta_row = delta_block.data() + r * n_out_sz + col0;
+          for (size_t c = 0; c < 16u; ++c) {
+            hat_row[c] = src[r * 16u + c];
+            delta_row[c] = orig_row[c] - hat_row[c];
+          }
+        }
+      }
+
+      if (l_tilde != nullptr && row0 > 0u) {
+        for (size_t r = 0; r < row0; ++r) {
+          float *eff_row = t_eff.data() + r * n_out_sz;
+          for (size_t s = 0; s < 16u; ++s) {
+            const float coeff = l_tilde[(row0 + s) * k_in_sz + r];
+            if (coeff == 0.0f) continue;
+            const float *delta_row = delta_block.data() + s * n_out_sz;
+            for (size_t c = 0; c < n_out_sz; ++c) {
+              eff_row[c] += coeff * delta_row[c];
+            }
           }
         }
       }
     }
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return RC_BAD_ALLOC;
+  } catch (...) {
+    return RC_UNKNOWN_EXC;
   }
-  return 0;
 }
 
 }  // extern "C"

@@ -5,6 +5,7 @@ Implements HESSIAN.md and PIECE.md regularization rules with FP32/FP64 accumulat
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
@@ -16,6 +17,10 @@ HESS_MODE_FULL = 0
 HESS_MODE_DAMPED = 1
 HESS_MODE_IDENTITY = 2
 HESS_MODE_SHRUNK = 3
+
+_LAYER_RE = re.compile(r"^[0-9]+$")
+_WEIGHTS_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+_EXPERTS_RE = re.compile(r"^([0-9]+)-([0-9]+)$")
 
 
 @dataclass(frozen=True)
@@ -87,15 +92,23 @@ def _check_common_hess_meta(
     expected_hessian_id: str | None,
     expected_weights_id: str | None,
 ) -> None:
-    if expected_layer is not None and "layer" in meta:
-        if int(meta["layer"]) != expected_layer:
-            raise ValueError(f"Hessian layer metadata {meta['layer']!r} != expected {expected_layer}")
-    if expected_hessian_id is not None and "hessian_id" in meta:
-        if meta["hessian_id"] != expected_hessian_id:
-            raise ValueError(f"Hessian hessian_id {meta['hessian_id']!r} != expected {expected_hessian_id!r}")
-    if expected_weights_id is not None and "weights_id" in meta:
-        if meta["weights_id"] != expected_weights_id:
-            raise ValueError(f"Hessian weights_id {meta['weights_id']!r} != expected {expected_weights_id!r}")
+    layer_val = meta.get("layer")
+    if not layer_val or not _LAYER_RE.fullmatch(layer_val):
+        raise ValueError(f"Hessian missing or invalid required layer metadata: {layer_val!r}")
+    if expected_layer is not None and int(layer_val) != expected_layer:
+        raise ValueError(f"Hessian layer metadata {layer_val!r} != expected {expected_layer}")
+
+    hess_id = meta.get("hessian_id")
+    if not hess_id:
+        raise ValueError("Hessian missing required hessian_id metadata")
+    if expected_hessian_id is not None and hess_id != expected_hessian_id:
+        raise ValueError(f"Hessian hessian_id {hess_id!r} != expected {expected_hessian_id!r}")
+
+    weights_id = meta.get("weights_id")
+    if not weights_id or not _WEIGHTS_ID_RE.fullmatch(weights_id):
+        raise ValueError(f"Hessian missing or invalid required weights_id metadata: {weights_id!r}")
+    if expected_weights_id is not None and weights_id != expected_weights_id:
+        raise ValueError(f"Hessian weights_id {weights_id!r} != expected {expected_weights_id!r}")
 
 
 def load_expert_hessian(
@@ -118,13 +131,18 @@ def load_expert_hessian(
         expected_hessian_id=expected_hessian_id,
         expected_weights_id=expected_weights_id,
     )
+    exp_range = meta.get("experts")
+    if not exp_range:
+        raise ValueError("expert Hessian missing required experts metadata")
+    m_exp = _EXPERTS_RE.fullmatch(exp_range)
+    if not m_exp or int(m_exp.group(1)) != int(m_exp.group(2)):
+        raise ValueError(f"expert Hessian invalid single-expert range {exp_range!r}")
+    if expected_expert is not None and int(m_exp.group(1)) != expected_expert:
+        raise ValueError(f"expert Hessian experts={exp_range!r} != expected '{expected_expert}-{expected_expert}'")
+
     for req in ("gu", "down", "count"):
         if req not in tensors:
             raise ValueError(f"expert Hessian missing required tensor {req!r}")
-    if expected_expert is not None and "experts" in meta:
-        want = f"{expected_expert}-{expected_expert}"
-        if meta["experts"] != want:
-            raise ValueError(f"expert Hessian experts={meta['experts']!r} != expected {want!r}")
 
     gu = tensors["gu"]
     down = tensors["down"]
@@ -137,6 +155,10 @@ def load_expert_hessian(
         raise ValueError(f"expert Hessian down shape/dtype {down.shape}/{down.dtype}, expected (1, {ti})/float32")
     if count.dtype != np.int64 or count.shape != (1,):
         raise ValueError(f"expert Hessian count shape/dtype {count.shape}/{count.dtype}, expected (1,)/int64")
+    if not np.isfinite(gu).all():
+        raise ValueError("expert Hessian gu contains non-finite values")
+    if not np.isfinite(down).all():
+        raise ValueError("expert Hessian down contains non-finite values")
     c = int(count[0])
     if c < 0:
         raise ValueError(f"expert Hessian count must be >= 0, got {c}")
@@ -158,12 +180,12 @@ def load_shared_hessian(
     expected_hessian_id: str | None = None,
     expected_weights_id: str | None = None,
 ) -> SharedHessian:
-    """Parse and validate a hess-LLL-shared.safetensors or hess-LLL-dense.safetensors payload."""
+    """Parse and validate a calibration hess-LLL-shared.safetensors or hess-LLL-dense.safetensors payload."""
     tensors, meta = load_safetensors_bytes(data)
     if meta.get("layout") != "full, fp32":
         raise ValueError(f"unexpected shared Hessian layout {meta.get('layout')!r}")
-    if meta.get("sequences") not in ("calibration", "held out"):
-        raise ValueError(f"unexpected shared Hessian sequences={meta.get('sequences')!r}")
+    if meta.get("sequences") != "calibration":
+        raise ValueError(f"shared Hessian requires sequences='calibration', got {meta.get('sequences')!r}")
     _check_common_hess_meta(
         meta,
         expected_layer=expected_layer,
@@ -179,6 +201,11 @@ def load_shared_hessian(
         raise ValueError(f"mlp_in shape/dtype {mlp_in.shape}/{mlp_in.dtype}, expected ({hidden_size}, {hidden_size})/float32")
     if c_mlp.dtype != np.int64 or c_mlp.shape != (1,):
         raise ValueError(f"count_mlp_in shape/dtype {c_mlp.shape}/{c_mlp.dtype}, expected (1,)/int64")
+    if not np.isfinite(mlp_in).all():
+        raise ValueError("shared Hessian mlp_in contains non-finite values")
+    c_mlp_val = int(c_mlp[0])
+    if c_mlp_val < 0:
+        raise ValueError(f"count_mlp_in must be >= 0, got {c_mlp_val}")
 
     shared_down: np.ndarray | None = None
     c_down: int | None = None
@@ -188,21 +215,25 @@ def load_shared_hessian(
             raise ValueError(
                 f"shared_down_in shape/dtype {sd.shape}/{sd.dtype}, expected ({intermediate_size}, {intermediate_size})/float32"
             )
+        if not np.isfinite(sd).all():
+            raise ValueError("shared Hessian shared_down_in contains non-finite values")
         shared_down = sd
         if "count_shared_down_in" in tensors:
             cd = tensors["count_shared_down_in"]
             if cd.dtype != np.int64 or cd.shape != (1,):
                 raise ValueError(f"count_shared_down_in shape/dtype {cd.shape}/{cd.dtype}")
             c_down = int(cd[0])
+            if c_down < 0:
+                raise ValueError(f"count_shared_down_in must be >= 0, got {c_down}")
         else:
             # HESSIAN.md: local encoders may fall back to count_mlp_in if count_shared_down_in is absent.
-            c_down = int(c_mlp[0])
+            c_down = c_mlp_val
     elif require_shared_down:
         raise ValueError("shared expert slot requires shared_down_in in hess-LLL-shared.safetensors")
 
     return SharedHessian(
         mlp_in_sum=mlp_in,
-        count_mlp_in=int(c_mlp[0]),
+        count_mlp_in=c_mlp_val,
         shared_down_in_sum=shared_down,
         count_shared_down_in=c_down,
         metadata=meta,
@@ -297,11 +328,7 @@ def regularize_hessians(
                 shrink_applied=False,
             )
         sigma = float(damping)
-        mode = HESS_MODE_FULL
-        if c < hess_full and hess_full > hess_min:
-            frac = float(c - hess_min) / float(hess_full - hess_min)
-            sigma = float(damping) * (1.0 + 3.0 * (1.0 - frac))
-            mode = HESS_MODE_DAMPED
+        mode = HESS_MODE_DAMPED if c < hess_full else HESS_MODE_FULL
         return RegularizedHessians(
             h_gu=h_gu,
             h_down=h_down,
@@ -318,9 +345,15 @@ def regularize_hessians(
 
     c = int(expert_hess.count)
     skip_layers = parse_layer_ranges(shrink_skip_layers)
-    can_shrink = shrink > 0.0 and layer not in skip_layers
 
     if c == 0:
+        erank_prior = entropy_rank(prior_gu, float(damping))
+        can_shrink = (
+            shrink > 0.0
+            and layer not in skip_layers
+            and math.isfinite(erank_prior)
+            and erank_prior >= shrink_min_erank
+        )
         if can_shrink:
             return RegularizedHessians(
                 h_gu=prior_gu,
@@ -345,17 +378,24 @@ def regularize_hessians(
 
     h_gu_emp = (expert_hess.h_gu_sum.astype(np.float64) / float(c)).astype(np.float32)
     h_down_emp = (expert_hess.h_down_sum.astype(np.float64) / float(c)).astype(np.float32)
-    erank_gu_emp = entropy_rank(h_gu_emp, float(damping))
+    erank = entropy_rank(h_gu_emp, float(damping))
+    can_shrink = (
+        shrink > 0.0
+        and layer not in skip_layers
+        and math.isfinite(erank)
+        and erank >= shrink_min_erank
+    )
 
-    if can_shrink and (c < shrink or (math.isfinite(erank_gu_emp) and erank_gu_emp < shrink_min_erank)):
+    if can_shrink:
         w_emp = float(c) / (float(c) + float(shrink))
         w_prior = float(shrink) / (float(c) + float(shrink))
         h_gu_shrunk = (w_emp * h_gu_emp.astype(np.float64) + w_prior * prior_gu.astype(np.float64)).astype(np.float32)
+        h_down_out = h_down_emp if c >= hess_min else None
         erank_gu = entropy_rank(h_gu_shrunk, float(damping))
-        erank_down = entropy_rank(h_down_emp, float(damping))
+        erank_down = entropy_rank(h_down_out, float(damping)) if h_down_out is not None else float("nan")
         return RegularizedHessians(
             h_gu=h_gu_shrunk,
-            h_down=h_down_emp if c >= hess_min else None,
+            h_down=h_down_out,
             calib_tokens=c,
             hess_mode=HESS_MODE_SHRUNK,
             sigma=float(damping),
@@ -377,11 +417,7 @@ def regularize_hessians(
         )
 
     sigma = float(damping)
-    mode = HESS_MODE_FULL
-    if c < hess_full and hess_full > hess_min:
-        frac = float(c - hess_min) / float(hess_full - hess_min)
-        sigma = float(damping) * (1.0 + 3.0 * (1.0 - frac))
-        mode = HESS_MODE_DAMPED
+    mode = HESS_MODE_DAMPED if c < hess_full else HESS_MODE_FULL
 
     return RegularizedHessians(
         h_gu=h_gu_emp,
@@ -389,7 +425,7 @@ def regularize_hessians(
         calib_tokens=c,
         hess_mode=mode,
         sigma=sigma,
-        erank_gu=entropy_rank(h_gu_emp, sigma),
+        erank_gu=erank,
         erank_down=entropy_rank(h_down_emp, sigma),
         shrink_applied=False,
     )
@@ -398,13 +434,15 @@ def regularize_hessians(
 def cholesky_ldlq_factor_numpy(h: np.ndarray, sigma_init: float = 0.025) -> tuple[np.ndarray, float]:
     """Reference NumPy FP32/FP64 Cholesky block-16 unit-lower LDLQ factor L_tilde."""
     a = np.asarray(h, dtype=np.float32)
+    if a.ndim != 2 or a.shape[0] != a.shape[1] or a.shape[0] <= 0 or a.shape[0] % 16 != 0:
+        raise ValueError(f"Hessian must be square with positive dim % 16 == 0, got {a.shape}")
+    if not np.isfinite(a).all():
+        raise ValueError("Hessian contains non-finite values")
     dim = a.shape[0]
-    if a.ndim != 2 or a.shape[1] != dim or dim % 16 != 0:
-        raise ValueError(f"Hessian must be square with dim % 16 == 0, got {a.shape}")
     a64 = 0.5 * (a.astype(np.float64) + a.astype(np.float64).T)
     diag_mean = float(np.trace(a64)) / float(dim)
     if not math.isfinite(diag_mean) or diag_mean <= 0.0:
-        return np.eye(dim, dtype=np.float32), 0.0
+        raise ValueError(f"Hessian diagonal mean must be positive finite, got {diag_mean}")
 
     sigma = max(0.0, float(sigma_init))
     chol: np.ndarray | None = None
@@ -416,7 +454,7 @@ def cholesky_ldlq_factor_numpy(h: np.ndarray, sigma_init: float = 0.025) -> tupl
         except np.linalg.LinAlgError:
             sigma = 1e-4 if sigma <= 0.0 else sigma * 2.0
     if chol is None:
-        return np.eye(dim, dtype=np.float32), sigma
+        raise np.linalg.LinAlgError(f"Cholesky factorization failed after 8 damping retries (last sigma={sigma})")
 
     l_tilde = np.zeros((dim, dim), dtype=np.float64)
     n_blocks = dim // 16

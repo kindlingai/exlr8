@@ -7,20 +7,26 @@ Run with:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import http.server
 import json
 import math
 import os
 import re
 import signal
+import socket
 import socketserver
 import stat
 import struct
+import subprocess
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import numpy as np
 
@@ -36,12 +42,14 @@ from exlr8rocm.campfire import (
     load_key_file,
     validate_content_disposition_filename,
     validate_external_upload_url,
+    validate_safe_remote_url,
     validate_site_url,
 )
-from exlr8rocm.cli import build_arg_parser, detect_encoder_commit, run_worker
+from exlr8rocm.cli import build_arg_parser, detect_encoder_commit, process_claim, run_worker, sanitize_job_name
 from exlr8rocm.codebook import (
     C_MUL1,
     CODEBOOK_IDS,
+    SUPPORTED_CAMPFIRE_CODEBOOKS,
     codebook_f16,
     codebook_values,
     decode_tiles,
@@ -52,13 +60,14 @@ from exlr8rocm.codebook import (
     reconstruct,
     round_e4m3fn,
 )
-from exlr8rocm.encoder import EncodeConfig, encode_projection, encode_slot
+from exlr8rocm.encoder import EncodeConfig, _sample_gss_tiles, encode_projection, encode_slot
 from exlr8rocm.hessian import (
     HESS_MODE_DAMPED,
     HESS_MODE_FULL,
     HESS_MODE_IDENTITY,
     HESS_MODE_SHRUNK,
     cholesky_ldlq_factor_numpy,
+    entropy_rank,
     load_expert_hessian,
     load_shared_hessian,
     pack_triu,
@@ -67,9 +76,21 @@ from exlr8rocm.hessian import (
 )
 from exlr8rocm.native import NativeEncoderBackend, NumpyReferenceBackend, load_backend
 from exlr8rocm.piece import build_piece, decode_piece_bytes, parse_encode_args, verify_piece_bytes
-from exlr8rocm.safetensors_io import f32_to_bf16_bytes, parse_safetensors_header, serialize_safetensors_canonical
-from exlr8rocm.signs import intermediate_signs, layer_signs
-from exlr8rocm.weights import LocalCheckpointWeights, RemoteHFWeights, compute_weights_id
+from exlr8rocm.safetensors_io import (
+    MAX_HEADER_BYTES,
+    f32_to_bf16_bytes,
+    load_safetensors_bytes,
+    parse_safetensors_header,
+    serialize_safetensors_canonical,
+)
+from exlr8rocm.signs import PyTorchMT19937, intermediate_signs, layer_signs
+from exlr8rocm.weights import (
+    LocalCheckpointWeights,
+    RemoteHFWeights,
+    _HF_REPO_RE,
+    _SafeHFRedirectHandler,
+    compute_weights_id,
+)
 from exlr8writer import EncodedExpert, LayerData, ModelMetadata, ProjectionData, write_layer
 
 try:
@@ -446,21 +467,68 @@ class HessianAndLdlqTest(unittest.TestCase):
         eh = load_expert_hessian(exp_b, hidden_size=128, intermediate_size=128, expected_layer=10, expected_expert=2)
         sh = load_shared_hessian(sh_b, hidden_size=128, intermediate_size=128, expected_layer=10)
 
-        # Layer 10 with count=4000 < shrink=8000 -> shrunk mode (3)
-        reg_shrunk = regularize_hessians(layer=10, shared=False, expert_hess=eh, shared_hess=sh, shrink=8000)
+        # Smooth shrinkage gate: erank >= shrink_min_erank shrinks at ALL counts (both c < shrink and c > shrink).
+        emp_erank = entropy_rank(eh.h_gu_sum / float(eh.count), 0.025)
+        low_thresh = emp_erank * 0.5
+        high_thresh = emp_erank * 2.0
+
+        # Layer 10 with erank >= shrink_min_erank and count=4000 -> shrunk mode (3) with exact c/(c+shrink) blend.
+        reg_shrunk = regularize_hessians(
+            layer=10, shared=False, expert_hess=eh, shared_hess=sh, shrink=8000, shrink_min_erank=low_thresh
+        )
         self.assertEqual(reg_shrunk.hess_mode, HESS_MODE_SHRUNK)
         self.assertTrue(reg_shrunk.shrink_applied)
+        prior_gu = (sh.mlp_in_sum.astype(np.float64) / sh.count_mlp_in).astype(np.float32)
+        emp_gu = (eh.h_gu_sum.astype(np.float64) / eh.count).astype(np.float32)
+        want_blend = ((4000.0 / 12000.0) * emp_gu.astype(np.float64) + (8000.0 / 12000.0) * prior_gu.astype(np.float64)).astype(np.float32)
+        np.testing.assert_allclose(reg_shrunk.h_gu, want_blend, rtol=1e-6, atol=1e-6)
+
+        # High count (c=16000 > shrink=8000) STILL applies smooth c/(c+shrink) weighting!
+        exp_hi, _ = _make_hess_payloads(10, 2, 128, 128, "test-hess-v1", wid, count=16000, shared=False)
+        eh_hi = load_expert_hessian(exp_hi, hidden_size=128, intermediate_size=128, expected_layer=10, expected_expert=2)
+        reg_shrunk_hi = regularize_hessians(
+            layer=10, shared=False, expert_hess=eh_hi, shared_hess=sh, shrink=8000, shrink_min_erank=low_thresh
+        )
+        self.assertEqual(reg_shrunk_hi.hess_mode, HESS_MODE_SHRUNK)
+        self.assertTrue(reg_shrunk_hi.shrink_applied)
+        emp_gu_hi = (eh_hi.h_gu_sum.astype(np.float64) / eh_hi.count).astype(np.float32)
+        want_blend_hi = (
+            (16000.0 / 24000.0) * emp_gu_hi.astype(np.float64) + (8000.0 / 24000.0) * prior_gu.astype(np.float64)
+        ).astype(np.float32)
+        np.testing.assert_allclose(reg_shrunk_hi.h_gu, want_blend_hi, rtol=1e-6, atol=1e-6)
+
+        # Low erank (< shrink_min_erank) does NOT shrink!
+        reg_no_shrink = regularize_hessians(
+            layer=10, shared=False, expert_hess=eh, shared_hess=sh, shrink=8000, shrink_min_erank=high_thresh
+        )
+        self.assertEqual(reg_no_shrink.hess_mode, HESS_MODE_FULL)
+        self.assertFalse(reg_no_shrink.shrink_applied)
+
+        # Low count (< hess_min) under shrinkage -> h_down is identity (None) and erank_down MUST be NaN!
+        exp_sub, _ = _make_hess_payloads(10, 2, 128, 128, "test-hess-v1", wid, count=100, shared=False)
+        eh_sub = load_expert_hessian(exp_sub, hidden_size=128, intermediate_size=128, expected_layer=10, expected_expert=2)
+        reg_sub = regularize_hessians(
+            layer=10, shared=False, expert_hess=eh_sub, shared_hess=sh, shrink=8000, shrink_min_erank=low_thresh
+        )
+        self.assertEqual(reg_sub.hess_mode, HESS_MODE_SHRUNK)
+        self.assertIsNone(reg_sub.h_down)
+        self.assertTrue(math.isnan(reg_sub.erank_down))
 
         # Layer 4 in shrink_skip_layers="3-6" with count=4000 >= hess_full=2000 -> full mode (0)
-        reg_full = regularize_hessians(layer=4, shared=False, expert_hess=eh, shared_hess=sh, shrink=8000, shrink_skip_layers="3-6")
+        reg_full = regularize_hessians(
+            layer=4, shared=False, expert_hess=eh, shared_hess=sh, shrink=8000, shrink_min_erank=low_thresh, shrink_skip_layers="3-6"
+        )
         self.assertEqual(reg_full.hess_mode, HESS_MODE_FULL)
         self.assertFalse(reg_full.shrink_applied)
 
-        # Low token count inside skip layers -> damped (1) or identity (2)
+        # Low token count inside skip layers -> damped (1) with exact damping (no unspec'd 1x-4x ramp) or identity (2)
         exp_low, _ = _make_hess_payloads(4, 2, 128, 128, "test-hess-v1", wid, count=1000, shared=False)
         eh_low = load_expert_hessian(exp_low, hidden_size=128, intermediate_size=128)
-        reg_damped = regularize_hessians(layer=4, shared=False, expert_hess=eh_low, shared_hess=sh, shrink_skip_layers="3-6")
+        reg_damped = regularize_hessians(
+            layer=4, shared=False, expert_hess=eh_low, shared_hess=sh, damping=0.025, shrink_skip_layers="3-6"
+        )
         self.assertEqual(reg_damped.hess_mode, HESS_MODE_DAMPED)
+        self.assertAlmostEqual(reg_damped.sigma, 0.025, places=9)
 
         exp_tiny, _ = _make_hess_payloads(4, 2, 128, 128, "test-hess-v1", wid, count=100, shared=False)
         eh_tiny = load_expert_hessian(exp_tiny, hidden_size=128, intermediate_size=128)
@@ -1363,12 +1431,17 @@ class MockedCampfireOpenApiV1Test(unittest.TestCase):
                 rc = run_worker(args)
                 self.assertEqual(rc, 0)
 
-                # Verify presigned S3 PUT received ZERO Authorization and ZERO X-Protocol-Version!
+                # Verify presigned S3 PUT sent ONLY Content-Length (plus HTTP/1.1 Host) —
+                # zero Authorization, zero X-Protocol-Version, zero User-Agent, zero Content-Type!
                 self.assertEqual(len(state.s3_received_headers), 1)
                 s3_hdrs = state.s3_received_headers[0]
                 self.assertNotIn("authorization", s3_hdrs)
                 self.assertNotIn("x-protocol-version", s3_hdrs)
+                self.assertNotIn("user-agent", s3_hdrs)
+                self.assertNotIn("content-type", s3_hdrs)
+                self.assertNotIn("accept-encoding", s3_hdrs)
                 self.assertIn("content-length", s3_hdrs)
+                self.assertEqual(set(s3_hdrs.keys()), {"host", "content-length"})
 
                 # Verify HF Hub shard was accessed exclusively via Range requests (never full shard GET!).
                 range_reqs = [h for h in state.hf_range_headers if h is not None]
@@ -1436,7 +1509,30 @@ class HipWave32Wave64GuardsTest(unittest.TestCase):
         build_toml = (ROOT / "kernels" / "build.toml").read_text(encoding="utf-8")
         self.assertIn('backends = ["cuda", "rocm"]', build_toml)
         self.assertIn('language = "cpp-rocm"', build_toml)
-        self.assertIn('src = ["exlr8_hip/exlr8.hip"]', build_toml)
+        self.assertIn('src = ["exlr8_hip/exlr8.hip", "exlr8_hip/exlr8_enc_common.h"]', build_toml)
+
+        dockerfile = (ROOT / "Dockerfile.rocm").read_text(encoding="utf-8")
+        self.assertIn("-DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++", dockerfile)
+        self.assertIn("-DCMAKE_PREFIX_PATH=/opt/rocm", dockerfile)
+        self.assertNotIn("/opt/rocm/bin/hipcc", dockerfile)
+        self.assertNotIn("0000000-unchecked", dockerfile)
+
+        cmakelists = (HIP_DIR / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('list(APPEND CMAKE_PREFIX_PATH "$ENV{ROCM_PATH}" "/opt/rocm")', cmakelists)
+
+        rocm_doc = (ROOT / "docs" / "ROCM.md").read_text(encoding="utf-8")
+        self.assertIn("-DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++", rocm_doc)
+        self.assertIn("-DCMAKE_PREFIX_PATH=/opt/rocm", rocm_doc)
+        self.assertIn("--security-opt seccomp=unconfined", rocm_doc)
+        self.assertIn("stat -c '%g' /dev/kfd", rocm_doc)
+        self.assertIn("## Verification Status", rocm_doc)
+
+        exlr8_hip = (HIP_DIR / "exlr8.hip").read_text(encoding="utf-8")
+        self.assertIn("at::cuda::getCurrentDeviceProperties()", exlr8_hip)
+        self.assertIn("C10_CUDA_KERNEL_LAUNCH_CHECK()", exlr8_hip)
+        self.assertNotIn("at::hip::getCurrentDeviceProperties()", exlr8_hip)
+        self.assertNotIn("C10_HIP_KERNEL_LAUNCH_CHECK()", exlr8_hip)
+        self.assertIn("out.device() == codes.device()", exlr8_hip)
 
         binding_cpp = (ROOT / "kernels" / "torch-ext" / "torch_binding.cpp").read_text(encoding="utf-8")
         self.assertIn("defined(CUDA_KERNEL) || defined(ROCM_KERNEL)", binding_cpp)
@@ -1457,6 +1553,13 @@ class HipWave32Wave64GuardsTest(unittest.TestCase):
         self.assertIn("hipblasStrsm", vhip)
         self.assertIn("hipblasSgemm", vhip)
         self.assertIn("warpSize", vhip)
+        self.assertIn("struct HipBuffer", vhip)
+        self.assertIn("catch (const std::bad_alloc &)", vhip)
+        self.assertIn("d_work.alloc_bytes(static_cast<size_t>(lwork))", vhip)
+        self.assertNotIn("static_cast<size_t>(lwork) * sizeof(float)", vhip)
+
+        vcpu = (HIP_DIR / "viterbi_cpu.cpp").read_text(encoding="utf-8")
+        self.assertIn("catch (const std::bad_alloc &)", vcpu)
 
     def test_wave32_and_wave64_reduction_and_subwarp_simulation(self):
         """Simulate wave_shfl_xor_sub32 (Hadamard-128) and wave_reduce_argmin for warpSize=32 & 64."""
@@ -1501,6 +1604,706 @@ class HipWave32Wave64GuardsTest(unittest.TestCase):
             got = (lanes.reshape(n_sub, 128) * (1.0 / math.sqrt(128))).astype(np.float32)
             want = hadamard_128(x)
             np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+
+class ReviewSwarmRegressionTest(unittest.TestCase):
+    """Focused regression tests for every P0/P1/P2 finding from the review swarm."""
+
+    def test_ctypes_and_numpy_shape_validation(self):
+        backends = [NumpyReferenceBackend()]
+        c_be = _try_load_native_cpu_backend()
+        if c_be is not None:
+            backends.append(c_be)
+
+        for be in backends:
+            x = np.zeros((2, 128), dtype=np.float32)
+            # Mismatched pre/post scale lengths rejected before ctypes!
+            with self.assertRaises(ValueError):
+                be.hadamard_128(x, pre=np.ones(64, dtype=np.float32))
+            with self.assertRaises(ValueError):
+                be.hadamard_128(x, post=np.ones((1, 128), dtype=np.float32))
+            with self.assertRaises(ValueError):
+                be.hadamard_128(np.zeros((2, 100), dtype=np.float32))
+
+            # Non-square / wrong-dim Hessian rejected before ctypes!
+            with self.assertRaises(ValueError):
+                be.cholesky_ldlq_factor(np.eye(32, 16, dtype=np.float32))
+            with self.assertRaises(ValueError):
+                be.cholesky_ldlq_factor(np.eye(20, dtype=np.float32))
+            with self.assertRaises(ValueError):
+                be.cholesky_ldlq_factor(np.ones(32, dtype=np.float32))
+
+            # Wrong L_tilde shape and bad t_orig dims rejected before ctypes!
+            t_ok = np.zeros((32, 32), dtype=np.float32)
+            with self.assertRaises(ValueError):
+                be.ldlq_quantize(t_ok, np.eye(16, dtype=np.float32), 2, "mul1")
+            with self.assertRaises(ValueError):
+                be.ldlq_quantize(t_ok, np.zeros((32, 16), dtype=np.float32), 2, "mul1")
+            with self.assertRaises(ValueError):
+                be.ldlq_quantize(np.zeros((20, 32), dtype=np.float32), None, 2, "mul1")
+
+            # Bad tile shapes rejected before ctypes!
+            with self.assertRaises(ValueError):
+                be.encode_tiles(np.zeros((2, 15, 16), dtype=np.float32), 2, "mul1")
+            with self.assertRaises(ValueError):
+                be.decode_tiles(np.zeros((2, 30), dtype=np.int16), 2, "mul1")
+
+    def test_preupload_decode_rejects_garbage_nonmonotonic_herr_shared_and_max_bytes(self):
+        h_dim, i_dim, layer = 128, 128, 3
+        wid = "d" * 64
+        exp_b, sh_b = _make_hess_payloads(layer, 0, h_dim, i_dim, "calib-v1", wid, count=3000, shared=False)
+        eh = load_expert_hessian(exp_b, hidden_size=h_dim, intermediate_size=i_dim)
+        sh = load_shared_hessian(sh_b, hidden_size=h_dim, intermediate_size=i_dim)
+
+        rng = np.random.default_rng(77)
+        weights_hf = {
+            "gate": (rng.standard_normal((i_dim, h_dim)) * 0.05).astype(np.float32),
+            "up": (rng.standard_normal((i_dim, h_dim)) * 0.05).astype(np.float32),
+            "down": (rng.standard_normal((h_dim, i_dim)) * 0.05).astype(np.float32),
+        }
+        be = _try_load_native_cpu_backend() or NumpyReferenceBackend()
+        cfg = EncodeConfig(
+            layer=layer,
+            expert=0,
+            shared=False,
+            hidden_size=h_dim,
+            intermediate_size=i_dim,
+            routed_experts=2,
+            widths=(2, 3),
+            shared_widths=(3,),
+            codebooks={"k2": "mul1", "k3": "mul1"},
+            hessian_id="calib-v1",
+            damping=0.025,
+            gss_width=2,
+            gss_iters=3,
+            beam_width=32,
+            weights_id=wid,
+            encoder_commit="1234abcd",
+            encoding="2",
+        )
+        slot = encode_slot(weights_hf, cfg, expert_hess=eh, shared_hess=sh, backend=be)
+        piece_bytes = build_piece(slot)
+
+        # Valid piece passes full decode + herr parity verification, and sets exllamav3_version="none".
+        _, meta = verify_piece_bytes(
+            piece_bytes,
+            expected_layer=layer,
+            expected_expert=0,
+            expected_shared=False,
+            expected_widths=(2, 3),
+            expected_codebooks={"k2": "mul1", "k3": "mul1"},
+            expected_hessian_id="calib-v1",
+            expected_weights_id=wid,
+            hidden_size=h_dim,
+            intermediate_size=i_dim,
+            weights_hf=weights_hf,
+            hessians=slot.hessians,
+        )
+        self.assertEqual(meta["exllamav3_version"], "none")
+        self.assertEqual(meta["shared"], "false")
+
+        tensors, base_meta = load_safetensors_bytes(piece_bytes)
+
+        # 1. Garbage trellis bytes -> rejected by decode-before-upload plain_err check!
+        bad_tr_tensors = {k: v.copy() for k, v in tensors.items()}
+        bad_tr_tensors["k2.gate.trellis"] = np.full_like(bad_tr_tensors["k2.gate.trellis"], 0x5A5A, dtype=np.int16)
+        bad_tr_piece = serialize_safetensors_canonical(list(bad_tr_tensors.items()), base_meta)
+        with self.assertRaises(ValueError):
+            verify_piece_bytes(bad_tr_piece, weights_hf=weights_hf, hessians=slot.hessians)
+
+        # 2. Non-monotonic plain error across K (corrupt K3 slightly worse than K2 while keeping under max_plain_err)
+        nonmono_tensors = {k: v.copy() for k, v in tensors.items()}
+        # Flip one tile of k3.gate.trellis to increase K3 error above K2, or scale k3.gate.svh by 1.4x
+        nonmono_tensors["k3.gate.svh"] = (nonmono_tensors["k3.gate.svh"].astype(np.float32) * 1.45).astype(np.float16)
+        nonmono_piece = serialize_safetensors_canonical(list(nonmono_tensors.items()), base_meta)
+        with self.assertRaises(ValueError):
+            verify_piece_bytes(nonmono_piece, weights_hf=weights_hf, hessians=slot.hessians, max_plain_err=0.95)
+
+        # 3. Tampered stored herr -> rejected when recomputed herr disagrees!
+        bad_herr_tensors = {k: v.copy() for k, v in tensors.items()}
+        bad_herr_tensors["herr"][0, 0, 0] = np.float32(0.999)
+        bad_herr_piece = serialize_safetensors_canonical(list(bad_herr_tensors.items()), base_meta)
+        with self.assertRaises(ValueError):
+            verify_piece_bytes(bad_herr_piece, weights_hf=weights_hf, hessians=slot.hessians)
+
+        # 4. Routed piece missing shared="false" -> rejected!
+        bad_shared_meta = dict(base_meta)
+        del bad_shared_meta["shared"]
+        bad_shared_piece = serialize_safetensors_canonical(list(tensors.items()), bad_shared_meta)
+        with self.assertRaises(ValueError):
+            verify_piece_bytes(bad_shared_piece)
+
+        # 5. Exceeding maxPieceBytes = 2 * sum(required_tensor_bytes) + 16 MiB -> rejected!
+        bloated_tensors = list(tensors.items()) + [("pad_bloat", np.zeros((17 << 20,), dtype=np.uint8))]
+        bloated_piece = serialize_safetensors_canonical(bloated_tensors, base_meta)
+        with self.assertRaises(ValueError):
+            verify_piece_bytes(bloated_piece)
+
+    def test_hessian_strict_metadata_finiteness_and_cholesky_failure_raises(self):
+        wid = "b" * 64
+        exp_b, sh_b = _make_hess_payloads(5, 1, 128, 128, "h-v1", wid, count=2000, shared=False)
+        exp_t, exp_m = load_safetensors_bytes(exp_b)
+        sh_t, sh_m = load_safetensors_bytes(sh_b)
+
+        # Missing hessian_id / weights_id rejected.
+        for missing_key in ("hessian_id", "weights_id"):
+            m = dict(exp_m)
+            del m[missing_key]
+            with self.assertRaises(ValueError):
+                load_expert_hessian(serialize_safetensors_canonical(list(exp_t.items()), m), hidden_size=128, intermediate_size=128)
+            ms = dict(sh_m)
+            del ms[missing_key]
+            with self.assertRaises(ValueError):
+                load_shared_hessian(serialize_safetensors_canonical(list(sh_t.items()), ms), hidden_size=128, intermediate_size=128)
+
+        # sequences != "calibration" (e.g. "held out") rejected!
+        heldout_m = dict(sh_m, sequences="held out")
+        with self.assertRaises(ValueError):
+            load_shared_hessian(serialize_safetensors_canonical(list(sh_t.items()), heldout_m), hidden_size=128, intermediate_size=128)
+
+        # Non-finite tensors rejected!
+        nan_exp_t = {k: v.copy() for k, v in exp_t.items()}
+        nan_exp_t["gu"][0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            load_expert_hessian(serialize_safetensors_canonical(list(nan_exp_t.items()), exp_m), hidden_size=128, intermediate_size=128)
+        inf_sh_t = {k: v.copy() for k, v in sh_t.items()}
+        inf_sh_t["mlp_in"][0, 0] = np.inf
+        with self.assertRaises(ValueError):
+            load_shared_hessian(serialize_safetensors_canonical(list(inf_sh_t.items()), sh_m), hidden_size=128, intermediate_size=128)
+
+        # Cholesky factor failure MUST raise (never silently return identity!).
+        bad_h = np.eye(32, dtype=np.float32)
+        bad_h[0, 1] = bad_h[1, 0] = 1e6  # massively indefinite so 8 damping retries still fail
+        with self.assertRaises(np.linalg.LinAlgError):
+            cholesky_ldlq_factor_numpy(bad_h, sigma_init=0.001)
+        with self.assertRaises(ValueError):
+            cholesky_ldlq_factor_numpy(np.zeros((32, 32), dtype=np.float32), sigma_init=0.025)
+        c_be = _try_load_native_cpu_backend()
+        if c_be is not None:
+            with self.assertRaises(RuntimeError):
+                c_be.cholesky_ldlq_factor(bad_h, sigma_init=0.001)
+            with self.assertRaises(RuntimeError):
+                c_be.cholesky_ldlq_factor(np.zeros((32, 32), dtype=np.float32), sigma_init=0.025)
+
+    def test_wrapped_diagonal_gss_sigma_retry_propagation_codebooks_and_signs_f32(self):
+        # 1. Default advertised codebooks are strictly PIECE.md's (mcg, mul1, pmcgx).
+        self.assertEqual(SUPPORTED_CAMPFIRE_CODEBOOKS, ("mcg", "mul1", "pmcgx"))
+
+        # 2. Wrapped-diagonal GSS samples max(k16, n16) * w tiles across full matrix (tall, wide, square).
+        for k16, n16, w in ((8, 8, 3), (12, 4, 3), (4, 10, 2)):
+            # Encode tile coordinate (r, c) into each 16x16 block so we can verify exact selection.
+            mat = np.empty((16 * k16, 16 * n16), dtype=np.float32)
+            for rr in range(k16):
+                for cc in range(n16):
+                    mat[16 * rr : 16 * (rr + 1), 16 * cc : 16 * (cc + 1)] = float(rr * 100 + cc)
+            tiles = _sample_gss_tiles(mat, w)
+            expected_coords = [
+                (r % k16, (r + d) % n16)
+                for r in range(max(k16, n16))
+                for d in range(min(w, n16))
+            ]
+            self.assertEqual(tiles.shape, (len(expected_coords), 16, 16))
+            got_coords = [(int(round(t[0, 0])) // 100, int(round(t[0, 0])) % 100) for t in tiles]
+            self.assertEqual(got_coords, expected_coords)
+
+        # 3. Retry sigma propagation: a slightly indefinite Hessian bumps sigma above sigma_init
+        #    and encode_slot propagates that bumped sigma into slot.hessians.sigma & piece sigma tensor!
+        h_dim, i_dim = 128, 128
+        h_spd = _make_spd_hessian(h_dim, seed=31, correlated=False).astype(np.float64)
+        # Shift smallest eigenvalue slightly negative (-0.06 * diag_mean) so sigma=0.025 fails and retries to 0.05/0.1!
+        eigvals, eigvecs = np.linalg.eigh(h_spd)
+        diag_mean = float(np.trace(h_spd)) / h_dim
+        eigvals[0] = -0.06 * diag_mean
+        h_indef = ((eigvecs * eigvals) @ eigvecs.T).astype(np.float32)
+        h_indef = 0.5 * (h_indef + h_indef.T)
+
+        wid = "e" * 64
+        exp_b = serialize_safetensors_canonical(
+            [
+                ("gu", pack_triu(h_indef * 3000.0)[None, :]),
+                ("down", pack_triu(_make_spd_hessian(i_dim, seed=32) * 3000.0)[None, :]),
+                ("count", np.array([3000], dtype=np.int64)),
+            ],
+            {
+                "hessian_id": "retry-h",
+                "weights_id": wid,
+                "layer": "4",
+                "experts": "0-0",
+                "layout": "upper triangle, row-major, fp32",
+            },
+        )
+        _, sh_b = _make_hess_payloads(4, 0, h_dim, i_dim, "retry-h", wid, count=3000, shared=False)
+        eh = load_expert_hessian(exp_b, hidden_size=h_dim, intermediate_size=i_dim)
+        sh = load_shared_hessian(sh_b, hidden_size=h_dim, intermediate_size=i_dim)
+        rng = np.random.default_rng(19)
+        w_hf = {
+            "gate": (rng.standard_normal((i_dim, h_dim)) * 0.05).astype(np.float32),
+            "up": (rng.standard_normal((i_dim, h_dim)) * 0.05).astype(np.float32),
+            "down": (rng.standard_normal((h_dim, i_dim)) * 0.05).astype(np.float32),
+        }
+        be = _try_load_native_cpu_backend() or NumpyReferenceBackend()
+        cfg = EncodeConfig(
+            layer=4, expert=0, shared=False, hidden_size=h_dim, intermediate_size=i_dim, routed_experts=2,
+            widths=(2,), shared_widths=(2,), codebooks={"k2": "mul1"}, hessian_id="retry-h",
+            damping=0.025, gss_width=1, gss_iters=2, beam_width=32, weights_id=wid, encoder_commit="1234abcd",
+        )
+        slot = encode_slot(w_hf, cfg, expert_hess=eh, shared_hess=sh, backend=be)
+        self.assertGreater(slot.hessians.sigma, 0.025)
+        piece_b = build_piece(slot)
+        ptensors, _ = load_safetensors_bytes(piece_b)
+        self.assertAlmostEqual(float(ptensors["sigma"][0]), slot.hessians.sigma, places=6)
+
+        # 4. Refuse silent beam-128 CPU fallback for 20-bit pair codebooks when beam_width=0!
+        s_in, s_out = layer_signs(3, h_dim)
+        s_int = intermediate_signs(3, 0, "gate", i_dim)
+        with self.assertRaises(RuntimeError):
+            encode_projection(
+                w_hf["gate"], "gate", 2, "pmcgx",
+                signs_in=s_in, signs_out=s_out, signs_inter=s_int,
+                h_mat=None, sigma=0.0, gss_width=1, gss_iters=1, refine=(), beam_width=0, backend=be,
+            )
+
+        # 5. Refuse silent CPU upload fallback on --backend auto (must require explicit --backend cpu)!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key_file = root / "key.txt"
+            key_file.write_text("eq_auto_refuse_key_1234", encoding="utf-8")
+            os.chmod(key_file, 0o600)
+            ckpt = root / "ckpt"
+            _make_synthetic_checkpoint(ckpt, layer=3, h_dim=128, i_dim=128)
+            parser = build_arg_parser()
+            args = parser.parse_args(
+                [
+                    "--url", "http://127.0.0.1:9",
+                    "--key-file", str(key_file),
+                    "--bf16", str(ckpt),
+                    "--backend", "auto",
+                    "--encoder-commit", "abcdef12",
+                ]
+            )
+            with mock.patch("exlr8rocm.cli.load_backend", return_value=NumpyReferenceBackend()):
+                with self.assertRaises(RuntimeError):
+                    run_worker(args)
+
+        # 6. signs.py computes theta in float32 so boundary u2 values (0.25, 0.5, 0.75) match PyTorch!
+        class _BoundaryRng(PyTorchMT19937):
+            def __init__(self) -> None:
+                # 16 draws: u1 = 1 - u[0..7] = 0.5 (all positive radius);
+                # u2 = [0.25, 0.5, 0.75, 0.0, 0.25, 0.5, 0.75, 0.0]
+                u_first8 = [0x800000] * 8  # u = 0.5 -> u1 = 0.5
+                u_last8 = [0x400000, 0x800000, 0xC00000, 0x000000] * 2
+                self._seq = iter(u_first8 + u_last8)
+
+            def next_u32(self) -> int:
+                return next(self._seq)
+
+        signs = _BoundaryRng().normal_signs(16)
+        # In float32: 2*pi_f32 > 2*pi exact, so:
+        # u2=0.25 -> cos < 0 (-1), sin > 0 (+1)
+        # u2=0.50 -> cos < 0 (-1), sin < 0 (-1)
+        # u2=0.75 -> cos > 0 (+1), sin < 0 (-1)
+        # u2=0.00 -> cos > 0 (+1), sin == 0 (+1)
+        self.assertEqual(int(signs[0]), -1)   # cos(2*pi_f32 * 0.25) < 0 (float64 would wrongly give +1!)
+        self.assertEqual(int(signs[9]), -1)   # sin(2*pi_f32 * 0.50) < 0 (float64 would wrongly give +1!)
+        self.assertEqual(int(signs[2]), 1)    # cos(2*pi_f32 * 0.75) > 0 (float64 would wrongly give -1!)
+
+    def test_timeout_and_incomplete_read_idempotent_retry(self):
+        key = SecretKey("eq_retry_secret_token_999")
+        client = CampfireClient("http://127.0.0.1:1", key=key, max_retries=3, retry_backoff=0.001)
+
+        tokens_seen: list[str] = []
+        call_count = 0
+
+        class _FakeResp:
+            status = 201
+            headers = {"Content-Type": "application/json"}
+
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._body
+
+        claim_reply = json.dumps(
+            {
+                "job": "j1",
+                "job_version": 4,
+                "model": "m1",
+                "weights_id": "a" * 64,
+                "layer": 3,
+                "expert": 0,
+                "shared": False,
+                "expires_at": 1999999999000,
+                "hessians": {"shared": "/api/claims/j1/3/0/hess/shared", "expert": "/api/claims/j1/3/0/hess/expert"},
+                "upload": "/api/claims/j1/3/0/piece",
+                "encode": {
+                    "hessian_id": "h1",
+                    "widths": [2],
+                    "shared_widths": [2],
+                    "damping": 0.025,
+                    "codebooks": {"k2": "mul1"},
+                    "refine": [],
+                    "args": [],
+                },
+            }
+        ).encode("utf-8")
+
+        def _fake_open(req: Any, timeout: float = 0.0) -> _FakeResp:
+            nonlocal call_count
+            call_count += 1
+            body_doc = json.loads(req.data.decode("utf-8"))
+            tokens_seen.append(body_doc["request"])
+            if call_count == 1:
+                raise TimeoutError(f"timed out with {key._value}")
+            if call_count == 2:
+                raise http.client.IncompleteRead(b"partial")
+            if call_count == 3:
+                raise ConnectionResetError("connection reset by peer")
+            return _FakeResp(claim_reply)
+
+        with mock.patch.object(client._opener, "open", side_effect=_fake_open):
+            claims = client.create_claim(encoder="abcdef12", codebooks=["mul1"])
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(call_count, 4)
+        # All 4 attempts reused the EXACT same idempotency `request` token!
+        self.assertEqual(len(set(tokens_seen)), 1)
+
+        # Persistent TimeoutError is wrapped in CampfireError and redacts secret!
+        with mock.patch.object(client._opener, "open", side_effect=TimeoutError(f"leaked {key._value}")):
+            with self.assertRaises(CampfireError) as ctx:
+                client.create_claim(encoder="abcdef12", codebooks=["mul1"])
+            self.assertNotIn(key._value, str(ctx.exception))
+
+    def test_double_signal_claim_guard_and_503_delete_keeps_tracked_state(self):
+        key = SecretKey("eq_guard_key_7777")
+        client = CampfireClient("http://127.0.0.1:1", key=key, max_retries=2, retry_backoff=0.001)
+        guard = ClaimGuard(client)
+
+        def _mk_claim(exp: int) -> Claim:
+            return Claim.from_dict(
+                {
+                    "job": "j1",
+                    "job_version": 4,
+                    "model": "m1",
+                    "weights_id": "a" * 64,
+                    "layer": 3,
+                    "expert": exp,
+                    "shared": False,
+                    "expires_at": 1999999999000,
+                    "hessians": {"shared": "/h/s", "expert": "/h/e"},
+                    "upload": "/u",
+                    "encode": {
+                        "hessian_id": "h1",
+                        "widths": [2],
+                        "shared_widths": [2],
+                        "damping": 0.025,
+                        "codebooks": {"k2": "mul1"},
+                        "refine": [],
+                        "args": [],
+                    },
+                }
+            )
+
+        c0, c1, c2 = _mk_claim(0), _mk_claim(1), _mk_claim(2)
+
+        # 1. defer_signals() records signal during create+register, finishes registering, then raises!
+        guard.register_pending_request("tok-123")
+        with self.assertRaises(KeyboardInterrupt):
+            with guard.defer_signals():
+                guard._on_signal(signal.SIGTERM, None)  # deferred, does NOT interrupt next line!
+                guard.register(c0)
+                guard.clear_pending_request("tok-123")
+        self.assertEqual(guard.pending_requests(), [])
+        self.assertEqual([c.expert for c in guard.active_claims()], [0])
+
+        # 2. Double signal & per-claim BaseException during cleanup NEVER abort releasing remaining claims;
+        #    and HTTP 503 keeps the failed claim in tracked state!
+        guard.register(c1)
+        guard.register(c2)
+        attempted: list[int] = []
+
+        def _fake_release(job: str, layer: int, expert: int, *, timeout: float = 5.0) -> dict[str, Any]:
+            attempted.append(expert)
+            if expert == 0:
+                # Fire a SECOND signal mid-cleanup: must only record signal, NOT raise!
+                guard._on_signal(signal.SIGINT, None)
+                return {"released": True}
+            if expert == 1:
+                # Persistent HTTP 503: must NOT be dropped from tracked state!
+                raise CampfireError("HTTP 503 on DELETE: service unavailable", status=503)
+            # Even an injected KeyboardInterrupt on one claim must not stop cleanup of others.
+            return {"released": True}
+
+        with mock.patch.object(client, "release_claim", side_effect=_fake_release):
+            released = guard.release_all_active()
+
+        self.assertEqual(attempted, [0, 1, 2])
+        self.assertEqual(released, 2)
+        self.assertEqual(guard.signal_received, signal.SIGINT)
+        # Claim 1 (503) MUST remain in tracked state; claims 0 and 2 were cleanly removed!
+        self.assertEqual([c.expert for c in guard.active_claims()], [1])
+
+        # Also verify BaseException injected on one claim does not abort releasing subsequent claims.
+        guard.register(c0)
+        attempted2: list[int] = []
+
+        def _fake_release_baseexc(job: str, layer: int, expert: int, *, timeout: float = 5.0) -> dict[str, Any]:
+            attempted2.append(expert)
+            if expert == 1:
+                raise KeyboardInterrupt("injected second interrupt")
+            return {"released": True}
+
+        with mock.patch.object(client, "release_claim", side_effect=_fake_release_baseexc):
+            released2 = guard.release_all_active()
+        self.assertEqual(attempted2, [1, 0])
+        self.assertEqual(released2, 1)
+        self.assertEqual([c.expert for c in guard.active_claims()], [1])
+
+        # 3. Verify release_claim itself retries on HTTP 503 within <=5s timeout.
+        del_calls = 0
+
+        class _OkDelResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def __enter__(self) -> "_OkDelResp":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"released":true}'
+
+        def _flaky_del_open(req: Any, timeout: float = 0.0) -> _OkDelResp:
+            nonlocal del_calls
+            del_calls += 1
+            self.assertLessEqual(timeout, 5.0)
+            if del_calls == 1:
+                raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+            return _OkDelResp()
+
+        with mock.patch.object(client._opener, "open", side_effect=_flaky_del_open):
+            res = client.release_claim("j1", 3, 1, timeout=10.0)
+        self.assertEqual(del_calls, 2)
+        self.assertTrue(res["released"])
+
+    def test_ssrf_cgnat_rfc1918_ula_ipv4mapped_dns_failure_and_hf_repo_dot_segments(self):
+        blocked_urls = (
+            "https://100.64.0.1/bucket/obj",                  # CGNAT 100.64.0.0/10
+            "https://100.127.255.254/bucket/obj",             # CGNAT top end
+            "https://10.1.2.3/bucket/obj",                    # RFC1918
+            "https://172.16.0.5/bucket/obj",                  # RFC1918
+            "https://192.168.1.10/bucket/obj",                # RFC1918
+            "https://[fc00::1]/bucket/obj",                   # IPv6 ULA
+            "https://[fd12:3456::1]/bucket/obj",              # IPv6 ULA
+            "https://[::ffff:169.254.169.254]/latest",        # IPv4-mapped metadata
+            "https://[::ffff:10.0.0.1]/bucket/obj",           # IPv4-mapped RFC1918
+            "https://[::ffff:100.64.0.1]/bucket/obj",         # IPv4-mapped CGNAT
+            "https://[::ffff:127.0.0.1]/bucket/obj",          # IPv4-mapped loopback
+            "https://127.0.0.1/bucket/obj",                   # Loopback
+            "https://[::1]/bucket/obj",                       # IPv6 loopback
+        )
+        redir_handler = _SafeHFRedirectHandler(("https", "huggingface.co", 443), allow_loopback=False)
+        for u in blocked_urls:
+            with self.assertRaises(CampfireError, msg=u):
+                validate_external_upload_url(u, allow_loopback=False)
+            req = urllib.request.Request("https://huggingface.co/a/b")
+            with self.assertRaises(urllib.error.URLError, msg=f"redirect {u}"):
+                redir_handler.redirect_request(req, None, 302, "Found", {}, u)
+
+        # Fail closed on DNS failure (gaierror) AND empty getaddrinfo result!
+        with mock.patch("exlr8rocm.campfire.socket.getaddrinfo", side_effect=socket.gaierror("DNS fail")):
+            with self.assertRaises(CampfireError):
+                validate_safe_remote_url("https://unresolvable.invalid/obj", allow_loopback=False)
+        with mock.patch("exlr8rocm.campfire.socket.getaddrinfo", return_value=[]):
+            with self.assertRaises(CampfireError):
+                validate_safe_remote_url("https://empty-dns.invalid/obj", allow_loopback=False)
+        # Hostname resolving to CGNAT or RFC1918 is also blocked!
+        fake_cgnat = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.1.2", 0))]
+        with mock.patch("exlr8rocm.campfire.socket.getaddrinfo", return_value=fake_cgnat):
+            with self.assertRaises(CampfireError):
+                validate_safe_remote_url("https://internal-cgnat.example/obj", allow_loopback=False)
+
+        # Reject dot-only segments and ".." in _HF_REPO_RE.
+        for bad_repo in ("../secret", "org/..", "./model", "org/.", ".../model", "org/a..b"):
+            self.assertIsNone(_HF_REPO_RE.fullmatch(bad_repo), bad_repo)
+        for good_repo in ("org/Qwen3.8-Flash-Next", "kindlingai/DeepSeek-V4.1_Flash"):
+            self.assertIsNotNone(_HF_REPO_RE.fullmatch(good_repo), good_repo)
+
+    def test_bf16_hf_hub_cache_symlinks_and_large_checkpoint_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blobs = root / "blobs"
+            snap = root / "snapshots" / "rev123"
+            blobs.mkdir(parents=True)
+            snap.mkdir(parents=True)
+
+            # Build synthetic checkpoint, move shard into ../../blobs/<sha> and symlink from snapshots/<rev>/.
+            wid, refs = _make_synthetic_checkpoint(snap, layer=3, h_dim=128, i_dim=128)
+            shard_name = "model-00001-of-00001.safetensors"
+            blob_file = blobs / "deadbeef0123456789"
+            (snap / shard_name).rename(blob_file)
+            os.symlink(os.path.relpath(blob_file, snap), snap / shard_name)
+
+            # Standard HF hub-cache symlink MUST work cleanly!
+            prov = LocalCheckpointWeights(snap, expected_weights_id=wid)
+            loaded = prov.load_expert(3, 0, False, ("gate", "up", "down"))
+            for proj in ("gate", "up", "down"):
+                np.testing.assert_array_equal(loaded[proj], refs[(0, False, proj)])
+
+            # Traversal shard filename in weight_map MUST still be rejected!
+            with self.assertRaises(ValueError):
+                prov._shard_header("../blobs/deadbeef0123456789")
+
+            # Large MoE checkpoint header (> 1 MiB) MUST be accepted by LocalCheckpointWeights,
+            # while parse_safetensors_header (pieces) keeps the strict 1 MiB limit!
+            big_ckpt = root / "big_hdr_ckpt"
+            big_wid, big_refs = _make_synthetic_checkpoint(big_ckpt, layer=3, h_dim=128, i_dim=128)
+            raw_shard = (big_ckpt / shard_name).read_bytes()
+            orig_hdr_len = struct.unpack_from("<Q", raw_shard, 0)[0]
+            orig_hdr_json = raw_shard[8 : 8 + orig_hdr_len]
+            tensor_payload = raw_shard[8 + orig_hdr_len :]
+            # Pad JSON header with trailing spaces beyond 1 MiB (valid safetensors framing).
+            pad_needed = (MAX_HEADER_BYTES + 4096) - len(orig_hdr_json)
+            padded_hdr = orig_hdr_json + (b" " * pad_needed)
+            padded_shard = struct.pack("<Q", len(padded_hdr)) + padded_hdr + tensor_payload
+            (big_ckpt / shard_name).write_bytes(padded_shard)
+
+            # Piece parser rejects > 1 MiB header!
+            with self.assertRaises(ValueError):
+                parse_safetensors_header(padded_shard)
+            # Source checkpoint loader accepts > 1 MiB header (up to 100 MiB)!
+            big_prov = LocalCheckpointWeights(big_ckpt, expected_weights_id=big_wid)
+            big_loaded = big_prov.load_expert(3, 0, False, ("gate",))
+            np.testing.assert_array_equal(big_loaded["gate"], big_refs[(0, False, "gate")])
+
+    def test_presigned_s3_put_retry_and_error_sanitization(self):
+        attempts = 0
+        seen_headers: list[dict[str, str]] = []
+
+        class _FlakyS3Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_PUT(self) -> None:
+                nonlocal attempts
+                attempts += 1
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+                cl = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(cl)
+                if self.path.startswith("/fail-xml"):
+                    xml = (
+                        b'<?xml version="1.0" encoding="UTF-8"?>'
+                        b"<Error><Code>Signature\x07DoesNotMatch</Code>"
+                        b"<StringToSign>AWS4-SECRET-STRING-TO-SIGN</StringToSign>"
+                        b"<SignatureProvided>SUPER_SECRET_SIG_98765</SignatureProvided></Error>"
+                    )
+                    self.send_response(403)
+                    self.send_header("Content-Length", str(len(xml)))
+                    self.end_headers()
+                    self.wfile.write(xml)
+                    return
+                if attempts == 1:
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FlakyS3Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            client = CampfireClient(f"http://127.0.0.1:{port}", key=SecretKey("eq_s3_key_1"), max_retries=2, retry_backoff=0.001)
+
+            # 1. Transient 503 retries cleanly and sends ONLY Host + Content-Length.
+            client._presigned_s3_put(f"http://127.0.0.1:{port}/ok?X-Amz-Signature=abc", b"hello-piece")
+            self.assertEqual(attempts, 2)
+            for hdrs in seen_headers:
+                self.assertEqual(set(hdrs.keys()), {"host", "content-length"})
+
+            # 2. S3 XML 403 error strips control chars, reports ONLY status + <Code>, and NEVER leaks signatures!
+            with self.assertRaises(CampfireError) as ctx:
+                client._presigned_s3_put(f"http://127.0.0.1:{port}/fail-xml?X-Amz-Signature=secret", b"hello-piece")
+            msg = str(ctx.exception)
+            self.assertIn("HTTP 403", msg)
+            self.assertIn("Signature DoesNotMatch", msg)
+            self.assertNotIn("\x07", msg)
+            self.assertNotIn("SUPER_SECRET_SIG_98765", msg)
+            self.assertNotIn("AWS4-SECRET-STRING-TO-SIGN", msg)
+            self.assertIsNone(ctx.exception.body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_key_custody_dirty_git_refusal_and_job_sanitization(self):
+        # 1. Key custody: reject whitespace / non-ASCII keys and wrong uid.
+        with self.assertRaises(ValueError):
+            SecretKey("eq_bad space")
+        with self.assertRaises(ValueError):
+            SecretKey("eq_bad\u00e9")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "k.txt"
+            p.write_text("eq_valid_ascii_key_123\n", encoding="utf-8")
+            os.chmod(p, 0o600)
+            real_stat = os.stat(p)
+            fake_stat = os.stat_result(
+                (real_stat.st_mode, real_stat.st_ino, real_stat.st_dev, real_stat.st_nlink,
+                 real_stat.st_uid + 1, real_stat.st_gid, real_stat.st_size,
+                 real_stat.st_atime, real_stat.st_mtime, real_stat.st_ctime)
+            )
+            with mock.patch("exlr8rocm.campfire.os.fstat", return_value=fake_stat):
+                with self.assertRaises(PermissionError):
+                    load_key_file(p)
+
+        # 2. detect_encoder_commit refuses non-git directory (no fake 0000000-unchecked) and dirty git tree!
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"EXLR8_ENCODER_COMMIT": ""}, clear=False):
+                with self.assertRaises(ValueError):
+                    detect_encoder_commit(None, repo_root=tmp)
+
+            # Create a tiny git repo with one clean commit, then dirty a tracked file.
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "test",
+                "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                "GIT_COMMITTER_NAME": "test",
+                "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            }
+            subprocess.check_call(["git", "init", "-q"], cwd=str(repo), env=env)
+            f = repo / "a.txt"
+            f.write_text("clean\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "a.txt"], cwd=str(repo), env=env)
+            subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=env)
+            with mock.patch.dict(os.environ, {"EXLR8_ENCODER_COMMIT": ""}, clear=False):
+                clean_sha = detect_encoder_commit(None, repo_root=repo)
+                self.assertRegex(clean_sha, r"^[0-9a-f]{7,40}$")
+                # Untracked file is ignored (--untracked-files=no).
+                (repo / "untracked.tmp").write_text("hi", encoding="utf-8")
+                self.assertEqual(detect_encoder_commit(None, repo_root=repo), clean_sha)
+                # Dirty tracked file MUST be refused!
+                f.write_text("dirty\n", encoding="utf-8")
+                with self.assertRaises(ValueError) as ctx:
+                    detect_encoder_commit(None, repo_root=repo)
+                self.assertIn("-dirty", str(ctx.exception))
+
+        # 3. claim.job sanitization for --output-dir filenames.
+        self.assertEqual(sanitize_job_name("glm53-mul1_v2.0"), "glm53-mul1_v2.0")
+        for bad_job in ("../escape", "a/b", "a\\b", "..", ".", "bad job", "x..y"):
+            with self.assertRaises(ValueError, msg=bad_job):
+                sanitize_job_name(bad_job)
 
 
 if __name__ == "__main__":

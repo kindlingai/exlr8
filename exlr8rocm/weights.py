@@ -10,11 +10,9 @@ Both modes verify `weights_id = sha256(config.json || model.safetensors.index.js
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import os
 import re
-import socket
 import struct
 import urllib.error
 import urllib.parse
@@ -24,15 +22,17 @@ from typing import Any, Mapping, Protocol
 
 import numpy as np
 
+from .campfire import CampfireError, atomic_write_bytes, validate_safe_remote_url
 from .safetensors_io import (
-    MAX_HEADER_BYTES,
+    MAX_CHECKPOINT_HEADER_BYTES,
     decode_tensor_bytes,
     read_safetensors_header_file,
     read_tensor_slice_file,
 )
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_HF_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+# Reject dot-only segments (".", "..") and ".." anywhere in HF repo id.
+_HF_REPO_RE = re.compile(r"^(?!\.+(/|$))(?!.*\.\.)[A-Za-z0-9._-]+/(?!\.+$)[A-Za-z0-9._-]+$")
 _HF_REV_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 
 
@@ -54,7 +54,7 @@ def compute_weights_id(model_dir: str | Path) -> str:
 
 
 def _safe_shard_name(name: str) -> str:
-    if not name or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+    if not name or name in (".", "..") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
         raise ValueError(f"unsafe shard filename {name!r}")
     if not _SAFE_SEGMENT_RE.fullmatch(name):
         raise ValueError(f"unexpected shard filename characters in {name!r}")
@@ -197,10 +197,15 @@ class LocalCheckpointWeights:
         cached = self._header_cache.get(shard)
         if cached is not None:
             return cached
-        shard_path = (self.root / shard).resolve()
+        safe_shard = _safe_shard_name(shard)
+        # Compare lexically (without resolve()) so standard HF hub-cache symlinks
+        # pointing from snapshots/<rev>/model-*.safetensors into ../../blobs/<sha> work.
+        shard_path = Path(os.path.normpath(str(self.root / safe_shard)))
         if shard_path.parent != self.root:
             raise ValueError(f"shard path escapes checkpoint root: {shard!r}")
-        header, _, data_start = read_safetensors_header_file(shard_path)
+        header, _, data_start = read_safetensors_header_file(
+            shard_path, max_header_bytes=MAX_CHECKPOINT_HEADER_BYTES
+        )
         self._header_cache[shard] = (header, data_start)
         return header, data_start
 
@@ -229,40 +234,11 @@ class LocalCheckpointWeights:
 
 
 def _validate_hf_endpoint(url: str, *, allow_loopback: bool = False) -> str:
-    parsed = urllib.parse.urlsplit(url)
-    host = (parsed.hostname or "").lower()
-    if parsed.username or parsed.password:
-        raise ValueError("HF endpoint URL must not contain embedded credentials")
-    if parsed.scheme == "https":
-        if not host:
-            raise ValueError(f"invalid HF endpoint URL {url!r}")
-    elif parsed.scheme == "http" and allow_loopback and host in ("127.0.0.1", "localhost", "::1"):
-        pass
-    else:
-        raise ValueError(f"HF endpoint must use https:// (got {url!r})")
-    return url.rstrip("/")
-
-
-def _is_blocked_ip(host: str, *, allow_loopback: bool = False) -> bool:
     try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        try:
-            infos = socket.getaddrinfo(host, None)
-        except OSError:
-            return False
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if _ip_forbidden(ip, allow_loopback=allow_loopback):
-                return True
-        return False
-    return _ip_forbidden(ip, allow_loopback=allow_loopback)
-
-
-def _ip_forbidden(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> bool:
-    if ip.is_loopback:
-        return not allow_loopback
-    return ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved
+        validate_safe_remote_url(url, allow_loopback=allow_loopback, label="HF endpoint")
+    except CampfireError as exc:
+        raise ValueError(str(exc)) from None
+    return url.rstrip("/")
 
 
 class _SafeHFRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -273,16 +249,12 @@ class _SafeHFRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._allow_loopback = allow_loopback
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            validate_safe_remote_url(newurl, allow_loopback=self._allow_loopback, label="HF redirect")
+        except CampfireError as exc:
+            raise urllib.error.URLError(str(exc)) from None
         parsed = urllib.parse.urlsplit(newurl)
         host = (parsed.hostname or "").lower()
-        if parsed.username or parsed.password:
-            raise urllib.error.URLError("refused redirect with embedded credentials")
-        if parsed.scheme == "http" and not (self._allow_loopback and host in ("127.0.0.1", "localhost", "::1")):
-            raise urllib.error.URLError(f"refused non-HTTPS redirect to {parsed.scheme}://")
-        if parsed.scheme not in ("https", "http") or not host:
-            raise urllib.error.URLError("refused redirect to invalid URL")
-        if _is_blocked_ip(host, allow_loopback=self._allow_loopback):
-            raise urllib.error.URLError(f"refused redirect to blocked address {host!r}")
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is None:
             return None
@@ -402,9 +374,7 @@ class RemoteHFWeights:
         if dst.is_file():
             return dst.read_bytes()
         data = self._http_get(self._file_url(safe))
-        tmp = dst.with_suffix(dst.suffix + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(dst)
+        atomic_write_bytes(dst, data)
         return data
 
     def _shard_header(self, shard: str) -> tuple[dict[str, Any], int]:
@@ -422,15 +392,18 @@ class RemoteHFWeights:
         url = self._file_url(safe)
         prefix = self._http_get(url, byte_range=(0, 7))
         header_len = struct.unpack("<Q", prefix)[0]
-        if header_len == 0 or header_len > MAX_HEADER_BYTES:
-            raise ValueError(f"remote shard {safe!r} has invalid header length {header_len}")
+        if header_len == 0 or header_len > MAX_CHECKPOINT_HEADER_BYTES:
+            raise ValueError(
+                f"remote shard {safe!r} has invalid header length {header_len} (limit {MAX_CHECKPOINT_HEADER_BYTES})"
+            )
         raw_hdr = self._http_get(url, byte_range=(8, 8 + header_len - 1))
         header = json.loads(raw_hdr.decode("utf-8"))
         header.pop("__metadata__", None)
         data_start = 8 + header_len
-        tmp = meta_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"data_start": data_start, "header": header}), encoding="utf-8")
-        tmp.replace(meta_path)
+        atomic_write_bytes(
+            meta_path,
+            json.dumps({"data_start": data_start, "header": header}).encode("utf-8"),
+        )
         self._header_cache[shard] = (header, data_start)
         return header, data_start
 
@@ -463,9 +436,7 @@ class RemoteHFWeights:
                 raw = slice_path.read_bytes()
             else:
                 raw = self._http_get(self._file_url(shard), byte_range=(data_start + start, data_start + end - 1))
-                tmp = slice_path.with_suffix(".tmp")
-                tmp.write_bytes(raw)
-                tmp.replace(slice_path)
+                atomic_write_bytes(slice_path, raw)
             arr = decode_tensor_bytes(raw, info["dtype"], info["shape"])
             out[proj] = np.ascontiguousarray(arr, dtype=np.float32)
         return out

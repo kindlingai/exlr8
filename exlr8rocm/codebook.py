@@ -29,8 +29,8 @@ CODEBOOK_IDS: dict[str, int] = {
     "pmul1x-f16": 7,
 }
 
-# Codebooks implemented bit-exact by this worker and accepted by Campfire v1.
-SUPPORTED_CAMPFIRE_CODEBOOKS: tuple[str, ...] = ("mcg", "mul1", "pmcgx", "pmul1x", "pmul1x-f16")
+# Default codebooks advertised to Campfire v1 (PIECE.md specified codebooks).
+SUPPORTED_CAMPFIRE_CODEBOOKS: tuple[str, ...] = ("mcg", "mul1", "pmcgx")
 
 # Exact required prefixes checked by Campfire (PIECE.md & GET /api/config -> codebooks).
 # Note the `/` separator between pair codebook multipliers in piece metadata.
@@ -125,15 +125,22 @@ def hadamard_matrix(n: int = 128) -> np.ndarray:
 def hadamard_128(x: np.ndarray, pre: np.ndarray | None = None, post: np.ndarray | None = None) -> np.ndarray:
     """Apply 128-point Sylvester Hadamard along the last dimension in float32."""
     arr = np.asarray(x, dtype=np.float32)
-    if arr.shape[-1] % 128 != 0:
-        raise ValueError(f"last dimension must be a multiple of 128, got {arr.shape[-1]}")
+    if arr.ndim < 1 or arr.shape[-1] <= 0 or arr.shape[-1] % 128 != 0:
+        raise ValueError(f"last dimension must be a positive multiple of 128, got {arr.shape}")
+    cols = arr.shape[-1]
     if pre is not None:
-        arr = arr * np.asarray(pre, dtype=np.float32)
+        pre_arr = np.asarray(pre, dtype=np.float32)
+        if pre_arr.ndim != 1 or pre_arr.shape != (cols,):
+            raise ValueError(f"pre scale must have shape ({cols},), got {pre_arr.shape}")
+        arr = arr * pre_arr
     had = hadamard_matrix(128)
     orig_shape = arr.shape
     out = (arr.reshape(-1, 128) @ had).reshape(orig_shape)
     if post is not None:
-        out = out * np.asarray(post, dtype=np.float32)
+        post_arr = np.asarray(post, dtype=np.float32)
+        if post_arr.ndim != 1 or post_arr.shape != (cols,):
+            raise ValueError(f"post scale must have shape ({cols},), got {post_arr.shape}")
+        out = out * post_arr
     return out
 
 
@@ -334,7 +341,14 @@ def decode_tiles(raw: np.ndarray, k: float, cb: str = "mcg") -> np.ndarray:
     k2 = check_width(k, cb)
     arr = np.ascontiguousarray(raw)
     if arr.dtype == np.int16:
+        if arr.ndim < 1 or arr.shape[-1] != 8 * k2:
+            raise ValueError(f"int16 codes last dimension must be {8 * k2}, got shape {arr.shape}")
         arr = arr.view(np.uint8)
+    elif arr.dtype == np.uint8:
+        if arr.ndim < 1 or arr.shape[-1] != 16 * k2:
+            raise ValueError(f"uint8 codes last dimension must be {16 * k2}, got shape {arr.shape}")
+    else:
+        raise ValueError(f"codes must have dtype uint8 or int16, got {arr.dtype}")
     arr = arr.reshape(-1, 16 * k2)
     n = arr.shape[0]
     bits = unpack_tile_bits(arr, k)

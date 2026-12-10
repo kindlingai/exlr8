@@ -13,10 +13,12 @@ import numpy as np
 
 from .codebook import CODEBOOK_METADATA, CODEBOOK_PREFIXES, decode_tiles, reconstruct, width_key
 from .encoder import EncodeConfig, EncodedSlot
+from .hessian import RegularizedHessians
 from .safetensors_io import load_safetensors_bytes, parse_safetensors_header, serialize_safetensors_canonical
 from .signs import layer_signs
 
 MAX_PIECE_TENSORS = 64
+MAX_PIECE_OVERHEAD_BYTES = 16 << 20  # 16 MiB (PIECE.md maxPieceBytes formula)
 DEFAULT_DAMPING = 0.025
 ENCODER_ID_RE = re.compile(r"^[0-9a-f]{7,40}(-unchecked)?$")
 ENCODING_RE = re.compile(r"^[1-9][0-9]{0,8}$")
@@ -207,7 +209,7 @@ def build_piece(slot: EncodedSlot, *, claim_args: Sequence[str] | None = None) -
         "encoder_commit": cfg.encoder_commit,
         "encoding": cfg.encoding,
         "encoder": "exlr8-rocm-worker 0.1.0",
-        "exllamav3_version": "0.0.43",
+        "exllamav3_version": "none",
         "torch_version": "none",
         "gpu": slot.backend_device,
         "shrink": str(int(cfg.shrink) if float(cfg.shrink).is_integer() else cfg.shrink),
@@ -265,8 +267,15 @@ def verify_piece_bytes(
     intermediate_size: int | None = None,
     gated: bool = True,
     check_signs: bool = True,
+    weights_hf: Mapping[str, np.ndarray] | None = None,
+    hessians: RegularizedHessians | None = None,
+    h_gu: np.ndarray | None = None,
+    h_down: np.ndarray | None = None,
+    max_plain_err: float = 0.5,
+    herr_rtol: float = 1e-3,
+    herr_atol: float = 1e-4,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Strictly verify exlr8-v2-job piece framing, metadata, tensors, side vectors, and signs."""
+    """Strictly verify exlr8-v2-job piece framing, metadata, tensors, side vectors, signs, and decoded parity."""
     header, meta, _ = parse_safetensors_header(data, max_tensors=MAX_PIECE_TENSORS)
     tensors, _ = load_safetensors_bytes(data)
 
@@ -294,6 +303,8 @@ def verify_piece_bytes(
         if meta.get("shared") != "true":
             raise ValueError(f"shared piece must set shared='true', got {meta.get('shared')!r}")
     else:
+        if meta.get("shared") != "false":
+            raise ValueError(f"routed piece must set shared='false', got {meta.get('shared')!r}")
         slot_e = int(meta["experts"])
         if expected_expert is not None and slot_e != expected_expert:
             raise ValueError(f"piece expert {slot_e} != expected {expected_expert}")
@@ -330,6 +341,7 @@ def verify_piece_bytes(
                 raise ValueError(f"encode_args includes unexpected pinned flag {flag}={got_flags[flag]!r}")
 
     # Validate signs.in and signs.out
+    required_tensor_bytes = 0
     for sname in ("signs.in", "signs.out"):
         if sname not in tensors:
             raise ValueError(f"piece missing {sname!r}")
@@ -338,6 +350,7 @@ def verify_piece_bytes(
             raise ValueError(f"{sname} invalid dtype/shape {sv.dtype}/{sv.shape}")
         if not np.isin(sv, (-1, 1)).all():
             raise ValueError(f"{sname} contains values outside {{-1, +1}}")
+        required_tensor_bytes += int(sv.nbytes)
 
     h_dim = int(tensors["signs.in"].shape[0])
     if int(tensors["signs.out"].shape[0]) != h_dim:
@@ -352,6 +365,8 @@ def verify_piece_bytes(
     # Validate required per-width tensors, codebook prefixes, and finite/nonzero invariants.
     active_s = meta["shared_widths"] if is_shared else meta["widths"]
     active_widths = [float(w) if "." in w else int(w) for w in active_s.split(",") if w]
+    if not active_widths:
+        raise ValueError("piece specifies no active widths")
     pre = "shared." if is_shared else ""
     projs = ("gate", "up", "down") if gated else ("up", "down")
 
@@ -389,6 +404,7 @@ def verify_piece_bytes(
                     raise ValueError(f"{tname} shape {tr.shape} != expected {want_shape}")
             if not np.any(tr):
                 raise ValueError(f"{tname} is all-zero")
+            required_tensor_bytes += int(tr.nbytes)
 
             inter_name = f"{pre}{wk}.{proj}.{'suh' if proj == 'down' else 'svh'}"
             block_name = f"{pre}{wk}.{proj}.{'sv_block' if proj == 'down' else 'su_block'}"
@@ -400,15 +416,93 @@ def verify_piece_bytes(
                     raise ValueError(f"{sname} invalid dtype/shape {sv.dtype}/{sv.shape}")
                 if not np.isfinite(sv).all() or not np.any(sv):
                     raise ValueError(f"{sname} must be finite and not all-zero")
+                required_tensor_bytes += int(sv.nbytes)
             if intermediate_size is not None and tensors[inter_name].shape != (1, intermediate_size):
                 raise ValueError(f"{inter_name} shape {tensors[inter_name].shape} != (1, {intermediate_size})")
             if tensors[block_name].shape != (1, h_dim // 128):
                 raise ValueError(f"{block_name} shape {tensors[block_name].shape} != (1, {h_dim // 128})")
 
+    # Enforce PIECE.md maxPieceBytes = 2 * sum(required_tensor_bytes) + 16 MiB.
+    max_piece_bytes = 2 * required_tensor_bytes + MAX_PIECE_OVERHEAD_BYTES
+    if len(data) > max_piece_bytes:
+        raise ValueError(f"piece size {len(data)} exceeds maxPieceBytes cap {max_piece_bytes}")
+
     if expected_refine and uses_pmcgx:
         want_suffix = "pass 2 again at steps " + ",".join(str(r) for r in expected_refine)
         if not meta.get("tail_biting", "").endswith(want_suffix):
             raise ValueError(f"tail_biting {meta.get('tail_biting')!r} must end with {want_suffix!r}")
+
+    # Pre-upload decode & reconstruction parity check against source weights_hf (PIECE.md C5).
+    if weights_hf is not None:
+        decoded = decode_piece_bytes(data)
+        proj_index = {"gate": 0, "up": 1, "down": 2}
+        herr_tensor = tensors.get(f"{pre}herr")
+        has_hess_spec = hessians is not None
+        eff_h_gu = hessians.h_gu if hessians is not None else h_gu
+        eff_h_down = hessians.h_down if hessians is not None else h_down
+
+        for proj in projs:
+            if proj not in weights_hf:
+                raise ValueError(f"weights_hf missing projection {proj!r} for pre-upload verification")
+            w_ref_hf = np.asarray(weights_hf[proj], dtype=np.float32)
+            w_ref = w_ref_hf.T.astype(np.float64)
+            w_norm2 = float(np.sum(w_ref * w_ref))
+            h_mat = eff_h_down if proj == "down" else eff_h_gu
+            plain_by_k: list[tuple[float, float]] = []
+
+            for wi, k in enumerate(active_widths):
+                if (k, proj) not in decoded:
+                    raise ValueError(f"decode_piece_bytes missing ({k}, {proj})")
+                w_dec_hf = decoded[(k, proj)]
+                if w_dec_hf.shape != w_ref_hf.shape:
+                    raise ValueError(
+                        f"decoded shape {w_dec_hf.shape} != reference shape {w_ref_hf.shape} for (K={k}, {proj})"
+                    )
+                if not np.isfinite(w_dec_hf).all():
+                    raise ValueError(f"decoded weight for (K={k}, {proj}) contains non-finite values")
+                w_dec = w_dec_hf.T.astype(np.float64)
+                dw = w_dec - w_ref
+                plain_err = float(np.sum(dw * dw)) / w_norm2 if w_norm2 > 0.0 else float(np.sum(dw * dw))
+                if not math.isfinite(plain_err) or plain_err > max_plain_err:
+                    raise ValueError(
+                        f"decoded plain_err={plain_err:.6g} for (K={k}, {proj}) is non-finite or exceeds {max_plain_err}"
+                    )
+                plain_by_k.append((float(k), plain_err))
+
+                if herr_tensor is not None:
+                    pi = proj_index[proj]
+                    if herr_tensor.ndim != 3 or herr_tensor.shape[0] != 1 or wi >= herr_tensor.shape[1] or pi >= herr_tensor.shape[2]:
+                        raise ValueError(f"{pre}herr has unexpected shape {herr_tensor.shape}")
+                    stored_herr = float(herr_tensor[0, wi, pi])
+                    if h_mat is not None:
+                        h64 = np.asarray(h_mat, dtype=np.float64)
+                        den = float(np.sum(w_ref * (h64 @ w_ref)))
+                        recomputed_herr = float(np.sum(dw * (h64 @ dw))) / den if den > 0.0 else float("nan")
+                        if math.isnan(recomputed_herr):
+                            if not math.isnan(stored_herr):
+                                raise ValueError(
+                                    f"stored herr={stored_herr} != NaN expected for zero Hessian denom on (K={k}, {proj})"
+                                )
+                        elif not math.isfinite(stored_herr) or not math.isclose(
+                            recomputed_herr, stored_herr, rel_tol=herr_rtol, abs_tol=herr_atol
+                        ):
+                            raise ValueError(
+                                f"recomputed herr={recomputed_herr:.6g} disagrees with stored herr={stored_herr:.6g} "
+                                f"for (K={k}, {proj})"
+                            )
+                    elif has_hess_spec:
+                        if not math.isnan(stored_herr):
+                            raise ValueError(
+                                f"identity Hessian piece must report NaN herr for (K={k}, {proj}), got {stored_herr}"
+                            )
+
+            plain_by_k.sort(key=lambda item: item[0])
+            for (k_prev, err_prev), (k_next, err_next) in zip(plain_by_k, plain_by_k[1:]):
+                if k_next > k_prev and ((w_norm2 > 0.0 and err_next >= err_prev) or err_next > err_prev):
+                    raise ValueError(
+                        f"decoded plain_err is non-monotonic across widths for {proj}: "
+                        f"K={k_prev} ({err_prev:.6g}) -> K={k_next} ({err_next:.6g})"
+                    )
 
     return header, meta
 

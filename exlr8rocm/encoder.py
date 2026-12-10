@@ -6,7 +6,7 @@ reconstructs accurately through loader/exlr8.py and passes Campfire/feeder C5/C6
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -81,6 +81,7 @@ class EncodedProjection:
     gscale: float
     herr: float                     # tr(dW^T H dW) / tr(W^T H W), or NaN in identity mode
     plain_err: float                # ||dW||_F^2 / ||W||_F^2
+    sigma_used: float = 0.0         # effective Cholesky retry sigma used (0.0 in identity mode)
 
 
 @dataclass(frozen=True)
@@ -149,12 +150,13 @@ def _compute_base_scales(
 def _sample_gss_tiles(t_base: np.ndarray, gss_width: int) -> np.ndarray:
     """Extract wrapped diagonal 16x16 tiles for global scale search (PIECE.md `gss_width`)."""
     k16, n16 = t_base.shape[0] // 16, t_base.shape[1] // 16
-    w = max(1, min(int(gss_width), k16, n16))
+    w = max(1, min(int(gss_width), n16))
     tiles = []
-    for r in range(min(k16, max(w * 2, 4))):
+    for r in range(max(k16, n16)):
+        rr = r % k16
         for d in range(w):
-            c = (r + d) % n16
-            tiles.append(t_base[16 * r : 16 * (r + 1), 16 * c : 16 * (c + 1)])
+            cc = (r + d) % n16
+            tiles.append(t_base[16 * rr : 16 * (rr + 1), 16 * cc : 16 * (cc + 1)])
     return np.ascontiguousarray(np.stack(tiles, axis=0), dtype=np.float32)
 
 
@@ -253,6 +255,11 @@ def encode_projection(
 ) -> EncodedProjection:
     """Encode a single HF weight matrix (out, in) at width K using codebook."""
     check_width(k, codebook)
+    if beam_width <= 0 and is_pair_codebook(codebook) and backend.info.backend != "rocm":
+        raise RuntimeError(
+            f"exact 20-bit pair codebook {codebook!r} requires a ROCm GPU backend; "
+            "refusing silent beam-128 CPU degradation (pass explicit --backend cpu with --beam-width > 0 for testing)"
+        )
     # Internal EXLR8 orientation is W (in, out) = W_hf^T.
     w_ref = np.ascontiguousarray(np.asarray(w_hf, dtype=np.float32).T)
 
@@ -303,14 +310,13 @@ def encode_projection(
 
     # 5. Rotate Hessian into T's domain and factorize block-16 LDLQ L_tilde.
     l_tilde: np.ndarray | None = None
+    sigma_used = 0.0
     if h_mat is not None:
         h_rot = _rotate_hessian(h_mat, suh_exact, backend)
-        l_tilde, _ = backend.cholesky_ldlq_factor(h_rot, sigma_init=sigma)
+        l_tilde, sigma_used = backend.cholesky_ldlq_factor(h_rot, sigma_init=sigma)
 
     # 6. Run block-16 LDLQ + tail-biting Viterbi search.
     eff_beam = beam_width
-    if eff_beam <= 0 and is_pair_codebook(codebook) and backend.info.backend != "rocm":
-        eff_beam = 128
     eff_refine = refine if is_pair_codebook(codebook) else ()
     codes, t_hat = backend.ldlq_quantize(
         t_target, l_tilde, k, codebook, refine=eff_refine, beam_width=eff_beam
@@ -326,6 +332,7 @@ def encode_projection(
         gscale=float(g),
         herr=float(herr),
         plain_err=float(plain_err),
+        sigma_used=float(sigma_used),
     )
 
 
@@ -361,6 +368,7 @@ def encode_slot(
     }
 
     results: dict[float, dict[str, EncodedProjection]] = {}
+    eff_sigma = reg.sigma
     for k in config.active_widths:
         cb = config.codebook_for_width(k)
         proj_map: dict[str, EncodedProjection] = {}
@@ -376,7 +384,7 @@ def encode_slot(
             if w_hf.shape != expected_shape:
                 raise ValueError(f"projection {proj!r} shape {w_hf.shape} != expected {expected_shape}")
             h_mat = reg.h_down if proj == "down" else reg.h_gu
-            proj_map[proj] = encode_projection(
+            proj_res = encode_projection(
                 w_hf,
                 proj,
                 k,
@@ -392,13 +400,17 @@ def encode_slot(
                 beam_width=config.beam_width,
                 backend=be,
             )
+            if h_mat is not None and proj_res.sigma_used > eff_sigma:
+                eff_sigma = proj_res.sigma_used
+            proj_map[proj] = proj_res
         results[k] = proj_map
 
+    final_hess = replace(reg, sigma=float(eff_sigma))
     return EncodedSlot(
         config=config,
         signs_in=s_in,
         signs_out=s_out,
-        hessians=reg,
+        hessians=final_hess,
         backend_device=f"{be.info.device} ({be.info.arch})" if be.info.backend == "rocm" else be.info.device,
         results=results,
     )

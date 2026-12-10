@@ -3,25 +3,32 @@
 Implements https://campfire.kindlingai.dev/api/v1/openapi.json:
 - Protocol version negotiation (`GET /api/config`, `X-Protocol-Version: 1`, `426` handling)
 - Unauthenticated active job discovery (`GET /api/jobs`)
-- Idempotent slot claiming (`POST /api/claims` with reused `request` token on 5xx retries)
-- Origin-bound Hessian downloads (`hess/expert`, `hess/shared`) with routed/shared cache separation
-  and Content-Disposition filename sanitization
-- Direct through-site PUT (`claim.upload`) and presigned S3 PUT (`upload_url` -> PUT with zero
-  Authorization/X-Protocol-Version -> `upload_done` with sha256)
-- Safe claim release (`DELETE /api/claims/{job}/{layer}/{expert}`) on errors and SIGINT/SIGTERM
-- Strict `0600` `--key-file` permission enforcement and zero secret leakage in logs/exceptions
+- Idempotent slot claiming (`POST /api/claims` with reused `request` token on 5xx/transport retries)
+- Origin-bound Hessian downloads (`hess/expert`, `hess/shared`) with routed/shared cache separation,
+  atomic mkstemp cache writes, and Content-Disposition filename sanitization
+- Direct through-site PUT (`claim.upload`) and presigned S3 PUT (`upload_url` -> raw `http.client`
+  PUT sending ONLY `Content-Length` -> `upload_done` with sha256)
+- Safe claim release (`DELETE /api/claims/{job}/{layer}/{expert}`) with 5xx retries (<=5s timeout),
+  tracked-state preservation on transient failures, and double-signal-safe `ClaimGuard` cleanup
+- Strict `O_NOFOLLOW` + `fstat` (`st_uid == geteuid()`, `mode & 0o077 == 0`) `--key-file` enforcement
+  and zero secret leakage in logs/exceptions
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import http.client
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
 import signal
 import socket
+import ssl
 import stat
+import tempfile
 import threading
 import time
 import urllib.error
@@ -29,11 +36,19 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
+
+LOG = logging.getLogger("exlr8rocm")
 
 PROTOCOL_VERSION = 1
 _CONTENT_DISP_RE = re.compile(r'filename="([^"]+)"')
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_KEY_VALUE_RE = re.compile(r"^[\x21-\x7e]+$")
+_S3_CODE_RE = re.compile(r"<Code>\s*([^<]{1,128})\s*</Code>")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_MAX_KEY_FILE_BYTES = 4096
+_MAX_DELETE_TIMEOUT_SEC = 5.0
 
 
 class CampfireError(RuntimeError):
@@ -71,8 +86,8 @@ class SecretKey:
 
     def __init__(self, value: str) -> None:
         cleaned = value.strip()
-        if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00")):
-            raise ValueError("API key must be a non-empty single-line string")
+        if not cleaned or not _KEY_VALUE_RE.fullmatch(cleaned):
+            raise ValueError("API key must be a non-empty printable ASCII token (^[\\x21-\\x7e]+$)")
         self._value = cleaned
 
     def bearer_header(self) -> str:
@@ -90,27 +105,64 @@ class SecretKey:
         return "<REDACTED>"
 
 
-def load_key_file(path: str | Path) -> SecretKey:
-    """Load Campfire API key from a regular file strictly enforcing 0600-class permissions.
+def atomic_write_bytes(dst: Path, data: bytes) -> None:
+    """Atomically write bytes to `dst` via mkstemp(dir=dst.parent) + os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(data)
+        os.replace(tmp_name, dst)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
-    Refuses symlinks, non-regular files, and any group/other permission bits (mode & 0o077 != 0).
+
+def load_key_file(path: str | Path) -> SecretKey:
+    """Load Campfire API key via O_RDONLY|O_NOFOLLOW + fstat enforcing ownership and 0600-class mode.
+
+    Refuses symlinks, non-regular files, owner uid != effective uid, group/other permission bits,
+    and non-ASCII or whitespace-containing keys.
     """
     p = Path(path)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        st = os.lstat(p)
+        fd = os.open(p, flags)
     except OSError as exc:
-        raise PermissionError(f"cannot access key file {p}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise PermissionError(f"key file {p} must not be a symlink")
-    if not stat.S_ISREG(st.st_mode):
-        raise PermissionError(f"key file {p} must be a regular file")
-    mode = stat.S_IMODE(st.st_mode)
-    if mode & 0o077:
-        raise PermissionError(
-            f"key file {p} has overly permissive mode {oct(mode)}; must have no group/other permissions (chmod 600)"
-        )
-    raw = p.read_text(encoding="utf-8")
-    return SecretKey(raw)
+        raise PermissionError(f"cannot securely open key file {p}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"key file {p} must be a regular file")
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise PermissionError(f"key file {p} owner uid {st.st_uid} != effective uid {os.geteuid()}")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o077:
+            raise PermissionError(
+                f"key file {p} has overly permissive mode {oct(mode)}; must have no group/other permissions (chmod 600)"
+            )
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw_bytes = f.read(_MAX_KEY_FILE_BYTES + 1)
+        if len(raw_bytes) > _MAX_KEY_FILE_BYTES:
+            raise ValueError(f"key file {p} exceeds maximum allowed key size ({_MAX_KEY_FILE_BYTES} bytes)")
+        try:
+            raw_text = raw_bytes.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"key file {p} must contain printable ASCII only") from exc
+        return SecretKey(raw_text)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _effective_port(parsed: urllib.parse.SplitResult) -> int:
@@ -158,38 +210,73 @@ def ensure_same_origin(expected_origin: tuple[str, str, int], url: str, *, label
     return url
 
 
-def validate_external_upload_url(url: str, *, allow_loopback: bool = False) -> str:
-    """Validate a presigned S3 upload URL against SSRF, link-local metadata IPs, and unsafe schemes."""
+def validate_safe_remote_url(
+    url: str,
+    *,
+    allow_loopback: bool = False,
+    label: str = "external",
+) -> str:
+    """Shared SSRF URL validator used for presigned uploads and remote HF endpoints/redirects.
+
+    - Enforces https:// (or http:// strictly for loopback hosts when allow_loopback=True).
+    - Refuses embedded credentials.
+    - Unwraps IPv6 ipv4_mapped addresses (e.g. ::ffff:127.0.0.1, ::ffff:100.64.0.1).
+    - Requires every resolved IP to be globally routable (ip.is_global; blocks RFC1918, ULA,
+      CGNAT 100.64.0.0/10, loopback, link-local, multicast, unspecified, reserved).
+    - Fails closed on DNS resolution errors or empty DNS responses.
+    """
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").lower()
     if parsed.username or parsed.password:
-        raise CampfireError("refused presigned upload URL containing embedded credentials")
+        raise CampfireError(f"refused {label} URL containing embedded credentials")
+    if not host:
+        raise CampfireError(f"refused {label} URL with empty host")
     if parsed.scheme == "https":
-        if not host:
-            raise CampfireError("refused presigned upload URL with empty host")
+        pass
     elif parsed.scheme == "http" and allow_loopback and _is_loopback_host(host):
         pass
     else:
-        raise CampfireError(f"refused presigned upload URL with disallowed scheme {parsed.scheme!r}")
+        raise CampfireError(f"refused {label} URL with disallowed scheme {parsed.scheme!r}")
 
     def _check_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
         if ip.is_loopback:
             if not allow_loopback:
-                raise CampfireError(f"refused presigned upload URL pointing to loopback address {ip}")
+                raise CampfireError(f"refused {label} URL pointing to loopback address {ip}")
             return
-        if ip.is_link_local or ip.is_private or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
-            raise CampfireError(f"refused presigned upload URL pointing to non-public address {ip}")
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_unspecified
+            or ip.is_reserved
+            or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET)
+        ):
+            raise CampfireError(f"refused {label} URL pointing to non-global address {ip}")
 
+    bare_host = host.split("%", 1)[0]
     try:
-        _check_ip(ipaddress.ip_address(host))
+        parsed_ip = ipaddress.ip_address(bare_host)
     except ValueError:
         try:
-            infos = socket.getaddrinfo(host, None)
-        except OSError:
-            infos = []
+            infos = socket.getaddrinfo(bare_host, None)
+        except OSError as exc:
+            raise CampfireError(f"refused {label} URL: DNS resolution failed for {host!r}: {exc}") from None
+        if not infos:
+            raise CampfireError(f"refused {label} URL: DNS resolution returned no addresses for {host!r}")
         for info in infos:
-            _check_ip(ipaddress.ip_address(info[4][0]))
+            addr_str = str(info[4][0]).split("%", 1)[0]
+            _check_ip(ipaddress.ip_address(addr_str))
+    else:
+        _check_ip(parsed_ip)
     return url
+
+
+def validate_external_upload_url(url: str, *, allow_loopback: bool = False) -> str:
+    """Validate a presigned S3 upload URL against SSRF, CGNAT/RFC1918/ULA, link-local, and unsafe schemes."""
+    return validate_safe_remote_url(url, allow_loopback=allow_loopback, label="presigned upload")
 
 
 def validate_content_disposition_filename(header_val: str | None) -> str | None:
@@ -200,9 +287,27 @@ def validate_content_disposition_filename(header_val: str | None) -> str | None:
     if not m:
         return None
     fname = m.group(1)
-    if "/" in fname or "\\" in fname or ".." in fname or "\x00" in fname or not _SAFE_FILENAME_RE.fullmatch(fname):
+    if (
+        "/" in fname
+        or "\\" in fname
+        or ".." in fname
+        or "\x00" in fname
+        or fname in (".", "..")
+        or not _SAFE_FILENAME_RE.fullmatch(fname)
+    ):
         raise CampfireError(f"refused unsafe Content-Disposition filename {fname!r}")
     return fname
+
+
+def _sanitize_s3_error(status: int, raw_body: bytes) -> str:
+    """Format a safe S3 PUT failure summary containing only HTTP status and sanitized <Code>."""
+    snippet = raw_body[:4096].decode("utf-8", errors="replace")
+    m = _S3_CODE_RE.search(snippet)
+    if m:
+        code = _CTRL_CHARS_RE.sub(" ", m.group(1)).strip()[:64]
+        if code:
+            return f"HTTP {status} (S3 Code={code})"
+    return f"HTTP {status}"
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -289,15 +394,19 @@ class Claim:
 
 
 class ClaimGuard:
-    """Thread-safe registry of active claims with SIGINT/SIGTERM automatic release."""
+    """Thread-safe registry of active claims and pending claim tokens with signal-safe release."""
 
     def __init__(self, client: "CampfireClient") -> None:
         self._client = client
         self._lock = threading.RLock()
         self._active: dict[tuple[str, int, int], Claim] = {}
+        self._pending_requests: set[str] = set()
         self.stop_event = threading.Event()
         self.signal_received: int | None = None
         self._prev_handlers: dict[int, Any] = {}
+        self._defer_depth = 0
+        self._deferred_signal: int | None = None
+        self._cleaning_up = False
 
     def register(self, claim: Claim) -> None:
         with self._lock:
@@ -307,27 +416,97 @@ class ClaimGuard:
         with self._lock:
             self._active.pop(claim.slot_key, None)
 
+    def register_pending_request(self, token: str) -> None:
+        with self._lock:
+            self._pending_requests.add(token)
+
+    def clear_pending_request(self, token: str) -> None:
+        with self._lock:
+            self._pending_requests.discard(token)
+
+    def pending_requests(self) -> list[str]:
+        with self._lock:
+            return sorted(self._pending_requests)
+
     def active_claims(self) -> list[Claim]:
         with self._lock:
             return list(self._active.values())
 
+    @contextlib.contextmanager
+    def defer_signals(self) -> Iterator[None]:
+        """Defer raising KeyboardInterrupt across atomic claim create+register sequences."""
+        self._defer_depth += 1
+        try:
+            yield
+        finally:
+            self._defer_depth -= 1
+            if self._defer_depth == 0 and self._deferred_signal is not None and not self._cleaning_up:
+                sig = self._deferred_signal
+                self._deferred_signal = None
+                raise KeyboardInterrupt(f"received deferred signal {sig}")
+
     def release_all_active(self) -> int:
+        """Release all tracked active claims with per-claim BaseException isolation.
+
+        Once cleanup starts, incoming signals are only recorded and never abort releasing
+        the remaining claims. Claims whose DELETE fails transiently (e.g. HTTP 503 / timeout)
+        are kept in tracked state rather than silently dropped.
+        """
+        self._cleaning_up = True
         released = 0
-        for claim in self.active_claims():
-            try:
-                self._client.release_claim(claim.job, claim.layer, claim.expert)
-                released += 1
-            except Exception:
-                pass
-            finally:
-                self.unregister(claim)
+        try:
+            pending = self.pending_requests()
+            if pending:
+                LOG.warning(
+                    "cleanup started with %d unresolved in-flight claim request token(s): %s",
+                    len(pending),
+                    ",".join(pending),
+                )
+            for claim in self.active_claims():
+                try:
+                    self._client.release_claim(claim.job, claim.layer, claim.expert, timeout=_MAX_DELETE_TIMEOUT_SEC)
+                    self.unregister(claim)
+                    released += 1
+                except CampfireError as exc:
+                    if exc.status in (404, 410):
+                        LOG.info(
+                            "claim %s/%d/%d already absent on server (HTTP %d); removing from tracked state",
+                            claim.job,
+                            claim.layer,
+                            claim.expert,
+                            exc.status,
+                        )
+                        self.unregister(claim)
+                    else:
+                        LOG.warning(
+                            "failed to release claim %s/%d/%d (kept tracked): %s",
+                            claim.job,
+                            claim.layer,
+                            claim.expert,
+                            self._client._redact(str(exc)),
+                        )
+                except BaseException as exc:
+                    LOG.warning(
+                        "interrupted while releasing claim %s/%d/%d (kept tracked): %s",
+                        claim.job,
+                        claim.layer,
+                        claim.expert,
+                        self._client._redact(str(exc)),
+                    )
+        finally:
+            self._cleaning_up = False
         return released
 
     def _on_signal(self, signum: int, _frame: Any) -> None:
-        # Never perform network I/O or acquire non-reentrant locks inside a signal handler;
-        # unwind via KeyboardInterrupt so the caller's finally block releases all active claims safely.
+        # Never perform network I/O or acquire locks inside a signal handler.
         self.signal_received = signum
         self.stop_event.set()
+        if self._cleaning_up:
+            # Once cleanup starts, only record the signal; never abort releasing the rest of the batch.
+            return
+        if self._defer_depth > 0:
+            self._deferred_signal = signum
+            return
         raise KeyboardInterrupt(f"received signal {signum}")
 
     def install_signal_handlers(self) -> None:
@@ -386,6 +565,9 @@ class CampfireClient:
         raw_body: bytes | None = None,
         extra_headers: Mapping[str, str] | None = None,
         retry_on_5xx: bool = False,
+        timeout: float | None = None,
+        deadline: float | None = None,
+        retry_backoff: float | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         if url_or_path.startswith("/") and not url_or_path.startswith("//"):
             url = f"{self.base_url}{url_or_path}"
@@ -410,19 +592,33 @@ class CampfireClient:
                 raise CampfireError("authenticated Campfire request requires --key-file")
             headers["Authorization"] = self._key.bearer_header()
 
+        base_timeout = self._timeout if timeout is None else float(timeout)
+        backoff_base = self._retry_backoff if retry_backoff is None else float(retry_backoff)
         attempts = (self._max_retries + 1) if retry_on_5xx else 1
-        last_err: Exception | None = None
+        url_path = urllib.parse.urlsplit(url).path
+        last_err: CampfireError | None = None
+
         for attempt in range(attempts):
+            req_timeout = base_timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                req_timeout = min(req_timeout, remaining)
+
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
-                with self._opener.open(req, timeout=self._timeout) as resp:
+                with self._opener.open(req, timeout=req_timeout) as resp:
                     status = int(getattr(resp, "status", 200))
                     resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                     return status, resp_headers, resp.read()
             except urllib.error.HTTPError as exc:
                 status = int(exc.code)
                 resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-                err_raw = exc.read()
+                try:
+                    err_raw = exc.read()
+                except (TimeoutError, ConnectionError, http.client.HTTPException, OSError):
+                    err_raw = b""
                 err_text = self._redact(err_raw.decode("utf-8", errors="replace"))
                 err_msg = err_text
                 try:
@@ -442,18 +638,104 @@ class CampfireClient:
                     ) from None
                 if status == 409 and err_msg.lower().startswith("no open slots"):
                     raise NoOpenSlotsError(f"HTTP 409: {err_msg}", status=409, body=err_text) from None
+
+                err_obj = CampfireError(
+                    f"HTTP {status} on {method} {url_path}: {err_msg}",
+                    status=status,
+                    body=err_text,
+                )
                 if retry_on_5xx and status >= 500 and attempt + 1 < attempts:
-                    time.sleep(self._retry_backoff * (2 ** attempt))
-                    last_err = CampfireError(f"HTTP {status}: {err_msg}", status=status, body=err_text)
+                    delay = backoff_base * (2 ** attempt)
+                    if deadline is not None and (time.monotonic() + delay) >= deadline:
+                        last_err = err_obj
+                        break
+                    time.sleep(delay)
+                    last_err = err_obj
                     continue
-                raise CampfireError(f"HTTP {status} on {method} {urllib.parse.urlsplit(url).path}: {err_msg}", status=status, body=err_text) from None
-            except urllib.error.URLError as exc:
-                msg = self._redact(str(exc.reason))
+                raise err_obj from None
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,
+                http.client.HTTPException,
+                OSError,
+            ) as exc:
+                raw_msg = str(exc.reason) if isinstance(exc, urllib.error.URLError) else f"{type(exc).__name__}: {exc}"
+                msg = self._redact(raw_msg)
+                err_obj = CampfireError(f"network error on {method} {url_path}: {msg}")
                 if retry_on_5xx and attempt + 1 < attempts:
-                    time.sleep(self._retry_backoff * (2 ** attempt))
-                    last_err = CampfireError(f"network error: {msg}")
+                    delay = backoff_base * (2 ** attempt)
+                    if deadline is not None and (time.monotonic() + delay) >= deadline:
+                        last_err = err_obj
+                        break
+                    time.sleep(delay)
+                    last_err = err_obj
                     continue
-                raise CampfireError(f"network error on {method} {urllib.parse.urlsplit(url).path}: {msg}") from None
+                raise err_obj from None
+
+        if last_err is not None:
+            raise last_err
+        raise CampfireError(f"request deadline exceeded on {method} {url_path}")
+
+    def _presigned_s3_put(self, put_url: str, piece_bytes: bytes) -> None:
+        """PUT piece bytes directly via http.client sending ONLY Content-Length (zero User-Agent/Content-Type)."""
+        parsed = urllib.parse.urlsplit(put_url)
+        host = parsed.hostname
+        if not host:
+            raise CampfireError("presigned S3 PUT URL missing host")
+        port = _effective_port(parsed)
+        target_path = parsed.path or "/"
+        if parsed.query:
+            target_path = f"{target_path}?{parsed.query}"
+        size = len(piece_bytes)
+
+        attempts = self._max_retries + 1
+        last_err: CampfireError | None = None
+        for attempt in range(attempts):
+            conn: http.client.HTTPConnection | None = None
+            try:
+                if parsed.scheme == "https":
+                    conn = http.client.HTTPSConnection(
+                        host,
+                        port=port,
+                        timeout=self._timeout,
+                        context=ssl.create_default_context(),
+                    )
+                else:
+                    conn = http.client.HTTPConnection(host, port=port, timeout=self._timeout)
+                # skip_accept_encoding=True + explicit Content-Length only:
+                # zero User-Agent, zero Content-Type, zero Authorization, zero X-Protocol-Version.
+                conn.putrequest("PUT", target_path, skip_accept_encoding=True)
+                conn.putheader("Content-Length", str(size))
+                conn.endheaders(message_body=piece_bytes)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                raw_body = resp.read(4096)
+                if status in (200, 201, 204):
+                    return
+                summary = self._redact(_sanitize_s3_error(status, raw_body))
+                err_obj = CampfireError(f"presigned S3 PUT failed: {summary}", status=status)
+                if (status >= 500 or status in (408, 429)) and attempt + 1 < attempts:
+                    time.sleep(self._retry_backoff * (2 ** attempt))
+                    last_err = err_obj
+                    continue
+                raise err_obj
+            except CampfireError:
+                raise
+            except (TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
+                msg = self._redact(_CTRL_CHARS_RE.sub(" ", f"{type(exc).__name__}: {exc}").strip()[:256])
+                err_obj = CampfireError(f"presigned S3 PUT transport error: {msg}")
+                if attempt + 1 < attempts:
+                    time.sleep(self._retry_backoff * (2 ** attempt))
+                    last_err = err_obj
+                    continue
+                raise err_obj from None
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
         assert last_err is not None
         raise last_err
@@ -496,7 +778,7 @@ class CampfireClient:
         count: int | None = None,
         request_id: str | None = None,
     ) -> list[Claim]:
-        """POST /api/claims with fresh idempotency request token reused on 5xx retries."""
+        """POST /api/claims with fresh idempotency request token reused on 5xx/transport retries."""
         req_token = request_id or secrets.token_urlsafe(18)
         payload: dict[str, Any] = {
             "encoder": encoder,
@@ -525,18 +807,50 @@ class CampfireClient:
             return [Claim.from_dict(c) for c in doc["claims"]]
         return [Claim.from_dict(doc)]
 
-    def release_claim(self, job: str, layer: int, expert: int) -> dict[str, Any]:
-        """DELETE /api/claims/{job}/{layer}/{expert}."""
+    def release_claim(
+        self,
+        job: str,
+        layer: int,
+        expert: int,
+        *,
+        timeout: float = _MAX_DELETE_TIMEOUT_SEC,
+    ) -> dict[str, Any]:
+        """DELETE /api/claims/{job}/{layer}/{expert} with 5xx retries within <=5s total budget."""
         path = f"/api/claims/{urllib.parse.quote(job, safe='')}/{int(layer)}/{int(expert)}"
-        _, _, raw = self._site_request("DELETE", path, auth=True, retry_on_5xx=False)
+        eff_timeout = min(max(0.1, float(timeout)), _MAX_DELETE_TIMEOUT_SEC)
+        deadline = time.monotonic() + eff_timeout
+        _, _, raw = self._site_request(
+            "DELETE",
+            path,
+            auth=True,
+            retry_on_5xx=True,
+            timeout=eff_timeout,
+            deadline=deadline,
+            retry_backoff=min(self._retry_backoff, 0.25),
+        )
         return dict(json.loads(raw.decode("utf-8")))
 
-    def release_all_claims(self, *, job: str | None = None) -> dict[str, Any]:
-        """DELETE /api/claims[?job=J]."""
+    def release_all_claims(
+        self,
+        *,
+        job: str | None = None,
+        timeout: float = _MAX_DELETE_TIMEOUT_SEC,
+    ) -> dict[str, Any]:
+        """DELETE /api/claims[?job=J] with 5xx retries within <=5s total budget."""
         path = "/api/claims"
         if job is not None:
             path += "?" + urllib.parse.urlencode({"job": job})
-        _, _, raw = self._site_request("DELETE", path, auth=True, retry_on_5xx=False)
+        eff_timeout = min(max(0.1, float(timeout)), _MAX_DELETE_TIMEOUT_SEC)
+        deadline = time.monotonic() + eff_timeout
+        _, _, raw = self._site_request(
+            "DELETE",
+            path,
+            auth=True,
+            retry_on_5xx=True,
+            timeout=eff_timeout,
+            deadline=deadline,
+            retry_backoff=min(self._retry_backoff, 0.25),
+        )
         return dict(json.loads(raw.decode("utf-8")))
 
     def download_hessians(
@@ -569,9 +883,7 @@ class CampfireClient:
             _, hdrs, shared_bytes = self._site_request("GET", shared_url, auth=True, retry_on_5xx=True)
             validate_content_disposition_filename(hdrs.get("content-disposition"))
             if cache_path is not None:
-                tmp = cache_path.with_suffix(".tmp")
-                tmp.write_bytes(shared_bytes)
-                tmp.replace(cache_path)
+                atomic_write_bytes(cache_path, shared_bytes)
 
         expert_bytes: bytes | None = None
         if not claim.shared:
@@ -608,19 +920,8 @@ class CampfireClient:
             if str(put_headers_raw.get("Content-Length")) != str(size):
                 raise CampfireError("presigned upload Content-Length header does not match piece size")
 
-            # 2. PUT to presigned S3 URL: STRICTLY NO Authorization and NO X-Protocol-Version!
-            put_headers = {"Content-Length": str(size)}
-            req = urllib.request.Request(put_url, data=piece_bytes, headers=put_headers, method="PUT")
-            try:
-                with self._opener.open(req, timeout=self._timeout) as resp:
-                    status = int(getattr(resp, "status", 200))
-                    if status not in (200, 201, 204):
-                        raise CampfireError(f"presigned S3 PUT returned unexpected status {status}", status=status)
-            except urllib.error.HTTPError as exc:
-                err_text = self._redact(exc.read().decode("utf-8", errors="replace"))
-                raise CampfireError(f"presigned S3 PUT failed with HTTP {exc.code}: {err_text}", status=int(exc.code)) from None
-            except urllib.error.URLError as exc:
-                raise CampfireError(f"presigned S3 PUT network error: {self._redact(str(exc.reason))}") from None
+            # 2. PUT to presigned S3 URL via raw http.client (ONLY Content-Length).
+            self._presigned_s3_put(put_url, piece_bytes)
 
             # 3. POST claim.upload_done (site origin, authenticated) with sha256
             _, _, raw_done = self._site_request(

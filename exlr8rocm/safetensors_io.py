@@ -11,7 +11,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-MAX_HEADER_BYTES = 1 << 20  # 1 MiB (PIECE.md framing rule)
+MAX_HEADER_BYTES = 1 << 20                  # 1 MiB (PIECE.md framing rule for pieces/Hessians)
+MAX_CHECKPOINT_HEADER_BYTES = 100 << 20     # 100 MiB (large MoE source checkpoint shards)
 
 DTYPE_ITEMSIZE: dict[str, int] = {
     "I8": 1,
@@ -90,7 +91,12 @@ def tensor_nbytes(dtype: str, shape: Sequence[int]) -> int:
     return elems * DTYPE_ITEMSIZE[dtype]
 
 
-def parse_safetensors_header(data: bytes | memoryview, *, max_tensors: int | None = None) -> tuple[dict[str, Any], dict[str, str], int]:
+def parse_safetensors_header(
+    data: bytes | memoryview,
+    *,
+    max_tensors: int | None = None,
+    max_header_bytes: int = MAX_HEADER_BYTES,
+) -> tuple[dict[str, Any], dict[str, str], int]:
     """Parse and strictly validate safetensors framing on an in-memory buffer.
 
     Returns (tensor_table, metadata, data_start).
@@ -99,7 +105,7 @@ def parse_safetensors_header(data: bytes | memoryview, *, max_tensors: int | Non
     if total < 8:
         raise ValueError(f"safetensors payload too short ({total} bytes)")
     header_len = struct.unpack_from("<Q", data, 0)[0]
-    if header_len > MAX_HEADER_BYTES or 8 + header_len > total:
+    if header_len > max_header_bytes or 8 + header_len > total:
         raise ValueError(f"invalid safetensors header length {header_len} for total size {total}")
     try:
         header = json.loads(bytes(data[8 : 8 + header_len]).decode("utf-8"))
@@ -183,7 +189,11 @@ def load_safetensors_file(path: str | Path) -> tuple[dict[str, np.ndarray], dict
     return load_safetensors_bytes(Path(path).read_bytes())
 
 
-def read_safetensors_header_file(path: str | Path) -> tuple[dict[str, Any], dict[str, str], int]:
+def read_safetensors_header_file(
+    path: str | Path,
+    *,
+    max_header_bytes: int = MAX_HEADER_BYTES,
+) -> tuple[dict[str, Any], dict[str, str], int]:
     """Read only the JSON header of a safetensors file without loading tensor bytes."""
     p = Path(path)
     total = p.stat().st_size
@@ -192,21 +202,30 @@ def read_safetensors_header_file(path: str | Path) -> tuple[dict[str, Any], dict
         if len(prefix) != 8:
             raise ValueError(f"{p}: truncated header length")
         header_len = struct.unpack("<Q", prefix)[0]
-        if header_len > MAX_HEADER_BYTES or 8 + header_len > total:
-            raise ValueError(f"{p}: invalid header length {header_len}")
+        if header_len == 0 or header_len > max_header_bytes or 8 + header_len > total:
+            raise ValueError(f"{p}: invalid header length {header_len} (limit {max_header_bytes})")
         raw_hdr = f.read(header_len)
         if len(raw_hdr) != header_len:
             raise ValueError(f"{p}: truncated header")
     header = json.loads(raw_hdr.decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError(f"{p}: safetensors header must be a JSON object")
     meta = header.pop("__metadata__", None) or {}
     return header, meta, 8 + header_len
 
 
-def read_tensor_slice_file(path: str | Path, tensor_name: str, header: Mapping[str, Any] | None = None, data_start: int | None = None) -> np.ndarray:
+def read_tensor_slice_file(
+    path: str | Path,
+    tensor_name: str,
+    header: Mapping[str, Any] | None = None,
+    data_start: int | None = None,
+    *,
+    max_header_bytes: int = MAX_HEADER_BYTES,
+) -> np.ndarray:
     """Read a single tensor from a local safetensors shard using direct file seek."""
     p = Path(path)
     if header is None or data_start is None:
-        header, _, data_start = read_safetensors_header_file(p)
+        header, _, data_start = read_safetensors_header_file(p, max_header_bytes=max_header_bytes)
     if tensor_name not in header:
         raise KeyError(f"{p}: tensor {tensor_name!r} not found")
     info = header[tensor_name]

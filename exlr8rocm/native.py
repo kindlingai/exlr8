@@ -134,7 +134,14 @@ class NativeEncoderBackend:
         cb = codebook_id(codebook)
         arr = np.ascontiguousarray(raw)
         if arr.dtype == np.int16:
+            if arr.ndim < 1 or arr.shape[-1] != 8 * k2:
+                raise ValueError(f"int16 codes last dimension must be {8 * k2}, got shape {arr.shape}")
             arr = arr.view(np.uint8)
+        elif arr.dtype == np.uint8:
+            if arr.ndim < 1 or arr.shape[-1] != 16 * k2:
+                raise ValueError(f"uint8 codes last dimension must be {16 * k2}, got shape {arr.shape}")
+        else:
+            raise ValueError(f"codes must have dtype uint8 or int16, got {arr.dtype}")
         arr = np.ascontiguousarray(arr.reshape(-1, 16 * k2), dtype=np.uint8)
         n_tiles = int(arr.shape[0])
         out = np.empty((n_tiles, 16, 16), dtype=np.float32)
@@ -154,12 +161,17 @@ class NativeEncoderBackend:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         k2 = check_width(k, codebook)
         cb = codebook_id(codebook)
-        src = np.ascontiguousarray(tiles, dtype=np.float32).reshape(-1, 16, 16)
+        src_in = np.ascontiguousarray(tiles, dtype=np.float32)
+        if src_in.ndim < 2 or src_in.shape[-2:] != (16, 16):
+            raise ValueError(f"tiles must have trailing shape (16, 16), got {src_in.shape}")
+        src = src_in.reshape(-1, 16, 16)
         n_tiles = int(src.shape[0])
         codes = np.empty((n_tiles, 8 * k2), dtype=np.int16)
         decoded = np.empty((n_tiles, 16, 16), dtype=np.float32)
         mse = np.empty((n_tiles,), dtype=np.float32)
         ref_arr = np.ascontiguousarray(list(refine), dtype=np.int32)
+        if ref_arr.ndim != 1:
+            raise ValueError(f"refine must be 1-D, got shape {ref_arr.shape}")
         ref_ptr = ref_arr.ctypes.data if ref_arr.size else None
         rc = self._lib.exlr8_enc_encode_tiles(
             src.ctypes.data,
@@ -181,11 +193,19 @@ class NativeEncoderBackend:
         self, x: np.ndarray, pre: np.ndarray | None = None, post: np.ndarray | None = None
     ) -> np.ndarray:
         arr = np.ascontiguousarray(x, dtype=np.float32)
+        if arr.ndim < 1:
+            raise ValueError(f"hadamard_128 input must have at least 1 dimension, got shape {arr.shape}")
         orig_shape = arr.shape
         cols = int(orig_shape[-1])
+        if cols <= 0 or cols % 128 != 0:
+            raise ValueError(f"hadamard_128 last dimension must be a positive multiple of 128, got {cols}")
         rows = int(arr.size // cols)
         pre_arr = None if pre is None else np.ascontiguousarray(pre, dtype=np.float32)
+        if pre_arr is not None and (pre_arr.ndim != 1 or pre_arr.shape != (cols,)):
+            raise ValueError(f"hadamard_128 pre scale must have shape ({cols},), got {pre_arr.shape}")
         post_arr = None if post is None else np.ascontiguousarray(post, dtype=np.float32)
+        if post_arr is not None and (post_arr.ndim != 1 or post_arr.shape != (cols,)):
+            raise ValueError(f"hadamard_128 post scale must have shape ({cols},), got {post_arr.shape}")
         out = np.empty_like(arr)
         rc = self._lib.exlr8_enc_hadamard_128(
             arr.ctypes.data,
@@ -201,6 +221,8 @@ class NativeEncoderBackend:
 
     def cholesky_ldlq_factor(self, h: np.ndarray, sigma_init: float = 0.025) -> tuple[np.ndarray, float]:
         mat = np.ascontiguousarray(h, dtype=np.float32)
+        if mat.ndim != 2 or mat.shape[0] != mat.shape[1] or mat.shape[0] <= 0 or mat.shape[0] % 16 != 0:
+            raise ValueError(f"Hessian must be a non-empty square 2-D matrix with dim % 16 == 0, got {mat.shape}")
         dim = int(mat.shape[0])
         out = np.empty((dim, dim), dtype=np.float32)
         sigma_used = ctypes.c_float(0.0)
@@ -224,9 +246,15 @@ class NativeEncoderBackend:
         k2 = check_width(k, codebook)
         cb = codebook_id(codebook)
         t = np.ascontiguousarray(t_orig, dtype=np.float32)
+        if t.ndim != 2 or t.shape[0] <= 0 or t.shape[1] <= 0 or t.shape[0] % 16 != 0 or t.shape[1] % 16 != 0:
+            raise ValueError(f"t_orig must be 2-D with positive dims divisible by 16, got {t.shape}")
         k_in, n_out = int(t.shape[0]), int(t.shape[1])
         l_arr = None if l_tilde is None else np.ascontiguousarray(l_tilde, dtype=np.float32)
+        if l_arr is not None and (l_arr.ndim != 2 or l_arr.shape != (k_in, k_in)):
+            raise ValueError(f"l_tilde must have exact shape ({k_in}, {k_in}), got {l_arr.shape}")
         ref_arr = np.ascontiguousarray(list(refine), dtype=np.int32)
+        if ref_arr.ndim != 1:
+            raise ValueError(f"refine must be 1-D, got shape {ref_arr.shape}")
         ref_ptr = ref_arr.ctypes.data if ref_arr.size else None
         codes = np.empty((k_in // 16, n_out // 16, 8 * k2), dtype=np.int16)
         t_hat = np.empty((k_in, n_out), dtype=np.float32)
@@ -513,7 +541,10 @@ class NumpyReferenceBackend:
         beam_width: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         k2 = check_width(k, codebook)
-        src = np.ascontiguousarray(tiles, dtype=np.float32).reshape(-1, 16, 16)
+        src_in = np.ascontiguousarray(tiles, dtype=np.float32)
+        if src_in.ndim < 2 or src_in.shape[-2:] != (16, 16):
+            raise ValueError(f"tiles must have trailing shape (16, 16), got {src_in.shape}")
+        src = src_in.reshape(-1, 16, 16)
         n_tiles = int(src.shape[0])
         codes = np.empty((n_tiles, 8 * k2), dtype=np.int16)
         decoded = np.empty((n_tiles, 16, 16), dtype=np.float32)
@@ -542,7 +573,14 @@ class NumpyReferenceBackend:
     ) -> tuple[np.ndarray, np.ndarray]:
         k2 = check_width(k, codebook)
         t = np.ascontiguousarray(t_orig, dtype=np.float32)
+        if t.ndim != 2 or t.shape[0] <= 0 or t.shape[1] <= 0 or t.shape[0] % 16 != 0 or t.shape[1] % 16 != 0:
+            raise ValueError(f"t_orig must be 2-D with positive dims divisible by 16, got {t.shape}")
         k_in, n_out = int(t.shape[0]), int(t.shape[1])
+        if l_tilde is not None:
+            l_arr = np.ascontiguousarray(l_tilde, dtype=np.float32)
+            if l_arr.ndim != 2 or l_arr.shape != (k_in, k_in):
+                raise ValueError(f"l_tilde must have exact shape ({k_in}, {k_in}), got {l_arr.shape}")
+            l_tilde = l_arr
         n_row_blocks = k_in // 16
         n_col_blocks = n_out // 16
         t_eff = t.copy()
