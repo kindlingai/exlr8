@@ -5,14 +5,18 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "exlr8writer"
 version = "0.1.0"
-description = "Provider based writer for EXLR8 model filesets"
+description = "Provider based writer and AMD ROCm Campfire worker for EXLR8 model filesets"
 readme = "exlr8writer/README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = { text = "MIT OR Apache-2.0" }
 dependencies = ["numpy>=1.24", "xxhash>=3.4"]
 
+[project.scripts]
+exlr8-rocm-worker = "exlr8rocm.cli:main"
+
 [tool.setuptools]
-packages = ["exlr8writer"]
+packages = ["exlr8writer", "exlr8rocm"]
 
 [tool.setuptools.package-data]
 exlr8writer = ["py.typed"]
+exlr8rocm = ["py.typed"]
