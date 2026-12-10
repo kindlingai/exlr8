@@ -229,7 +229,16 @@ def read_tensor_slice_file(
     if tensor_name not in header:
         raise KeyError(f"{p}: tensor {tensor_name!r} not found")
     info = header[tensor_name]
-    start, end = info["data_offsets"]
+    offsets = info.get("data_offsets")
+    if not isinstance(offsets, (list, tuple)) or len(offsets) != 2:
+        raise ValueError(f"{p}: tensor {tensor_name!r} has malformed data_offsets")
+    start, end = int(offsets[0]), int(offsets[1])
+    expected_nbytes = tensor_nbytes(info["dtype"], info["shape"])
+    if start < 0 or end < start or (end - start) != expected_nbytes:
+        raise ValueError(
+            f"{p}: tensor {tensor_name!r} has invalid data_offsets [{start}, {end}] "
+            f"(expected {expected_nbytes} bytes for {info['dtype']} {info['shape']})"
+        )
     with p.open("rb") as f:
         f.seek(data_start + start)
         raw = f.read(end - start)

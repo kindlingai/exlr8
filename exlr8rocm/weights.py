@@ -28,6 +28,7 @@ from .safetensors_io import (
     decode_tensor_bytes,
     read_safetensors_header_file,
     read_tensor_slice_file,
+    tensor_nbytes,
 )
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -346,26 +347,45 @@ class RemoteHFWeights:
         safe = _safe_shard_name(filename)
         return f"{self.endpoint}/{self.hf_repo}/resolve/{urllib.parse.quote(self.revision, safe='')}/{safe}"
 
-    def _http_get(self, url: str, *, byte_range: tuple[int, int] | None = None) -> bytes:
+    def _http_get(
+        self,
+        url: str,
+        *,
+        byte_range: tuple[int, int] | None = None,
+        max_bytes: int | None = None,
+    ) -> bytes:
         headers: dict[str, str] = {"User-Agent": "exlr8-rocm-worker/0.1.0"}
         if self._hf_token:
             headers["Authorization"] = f"Bearer {self._hf_token}"
         if byte_range is not None:
             lo, hi = byte_range
+            if lo < 0 or hi < lo:
+                raise ValueError(f"invalid byte range {byte_range}")
             headers["Range"] = f"bytes={lo}-{hi}"
         req = urllib.request.Request(url, headers=headers, method="GET")
         with self._opener.open(req, timeout=self._timeout) as resp:
             status = getattr(resp, "status", 200)
-            body = resp.read()
             if byte_range is not None:
                 want_len = byte_range[1] - byte_range[0] + 1
-                if status == 200 and len(body) > want_len:
-                    # Fallback if a mock/mirror ignored Range and returned the full object.
-                    body = body[byte_range[0] : byte_range[1] + 1]
-                elif status not in (200, 206):
-                    raise IOError(f"unexpected HTTP status {status} for byte range {byte_range}")
-                if len(body) != want_len:
-                    raise IOError(f"byte range {byte_range} returned {len(body)} bytes, expected {want_len}")
+                if status == 206:
+                    body = resp.read(want_len + 1)
+                    if len(body) != want_len:
+                        raise IOError(f"byte range {byte_range} returned {len(body)} bytes, expected {want_len}")
+                    return body
+                if status == 200:
+                    # Bounded fallback for local test mocks that ignore Range; never OOM on giant shards.
+                    cap = max(byte_range[1] + 1, want_len)
+                    if cap > MAX_CHECKPOINT_HEADER_BYTES:
+                        raise IOError(f"server ignored Range header (HTTP 200) for offset {byte_range}")
+                    body = resp.read(cap + 1)
+                    if len(body) < byte_range[1] + 1:
+                        raise IOError(f"byte range {byte_range} returned {len(body)} bytes, expected {want_len}")
+                    return body[byte_range[0] : byte_range[1] + 1]
+                raise IOError(f"unexpected HTTP status {status} for byte range {byte_range}")
+            limit = max_bytes if max_bytes is not None else MAX_CHECKPOINT_HEADER_BYTES
+            body = resp.read(limit + 1)
+            if len(body) > limit:
+                raise IOError(f"remote response exceeded maximum allowed size ({limit} bytes)")
             return body
 
     def _fetch_cached_file(self, filename: str) -> bytes:
@@ -429,7 +449,16 @@ class RemoteHFWeights:
             if tname not in header:
                 raise KeyError(f"remote shard {shard!r} missing tensor {tname!r}")
             info = header[tname]
-            start, end = info["data_offsets"]
+            offsets = info.get("data_offsets")
+            if not isinstance(offsets, (list, tuple)) or len(offsets) != 2:
+                raise ValueError(f"remote shard {shard!r} tensor {tname!r} has malformed data_offsets")
+            start, end = int(offsets[0]), int(offsets[1])
+            expected_nbytes = tensor_nbytes(info["dtype"], info["shape"])
+            if start < 0 or end < start or (end - start) != expected_nbytes:
+                raise ValueError(
+                    f"remote shard {shard!r} tensor {tname!r} has invalid data_offsets [{start}, {end}] "
+                    f"(expected {expected_nbytes} bytes)"
+                )
             slice_key = hashlib.sha256(f"{shard}:{tname}:{start}:{end}".encode("utf-8")).hexdigest()[:24]
             slice_path = self.slices_dir / f"{slice_key}.bin"
             if slice_path.is_file() and slice_path.stat().st_size == (end - start):

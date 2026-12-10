@@ -134,6 +134,10 @@ def load_key_file(path: str | Path) -> SecretKey:
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
     try:
         fd = os.open(p, flags)
     except OSError as exc:
@@ -166,9 +170,17 @@ def load_key_file(path: str | Path) -> SecretKey:
 
 
 def _effective_port(parsed: urllib.parse.SplitResult) -> int:
-    if parsed.port is not None:
-        return int(parsed.port)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid URL port: {exc}") from exc
+    if port is not None:
+        return int(port)
     return 443 if parsed.scheme == "https" else 80
+
+
+def _has_ctrl_or_space(url: str) -> bool:
+    return any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url)
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -177,9 +189,11 @@ def _is_loopback_host(host: str) -> bool:
 
 def validate_site_url(url: str, *, allow_loopback_http: bool = True) -> tuple[str, tuple[str, str, int]]:
     """Validate Campfire base URL and return (normalized_base_url, (scheme, host, port))."""
+    if _has_ctrl_or_space(url):
+        raise ValueError("site URL must not contain control characters or whitespace")
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").lower()
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username or parsed.password:
         raise ValueError("site URL must not contain embedded credentials")
     if parsed.scheme == "https":
         if not host:
@@ -196,13 +210,18 @@ def validate_site_url(url: str, *, allow_loopback_http: bool = True) -> tuple[st
 
 def ensure_same_origin(expected_origin: tuple[str, str, int], url: str, *, label: str) -> str:
     """Ensure a site-returned URL stays strictly on the configured Campfire origin."""
+    if _has_ctrl_or_space(url):
+        raise CampfireError(f"refused {label} URL containing control characters or whitespace")
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").lower()
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username or parsed.password:
         raise CampfireError(f"refused {label} URL containing embedded credentials")
     if parsed.scheme not in ("https", "http") or not host:
         raise CampfireError(f"refused invalid {label} URL")
-    got_origin = (parsed.scheme, host, _effective_port(parsed))
+    try:
+        got_origin = (parsed.scheme, host, _effective_port(parsed))
+    except ValueError as exc:
+        raise CampfireError(f"refused {label} URL with invalid port") from exc
     if got_origin != expected_origin:
         raise CampfireError(
             f"refused cross-origin {label} URL: expected origin {expected_origin}, got {got_origin}"
@@ -219,18 +238,24 @@ def validate_safe_remote_url(
     """Shared SSRF URL validator used for presigned uploads and remote HF endpoints/redirects.
 
     - Enforces https:// (or http:// strictly for loopback hosts when allow_loopback=True).
-    - Refuses embedded credentials.
+    - Refuses embedded credentials, control characters/whitespace, and invalid ports.
     - Unwraps IPv6 ipv4_mapped addresses (e.g. ::ffff:127.0.0.1, ::ffff:100.64.0.1).
     - Requires every resolved IP to be globally routable (ip.is_global; blocks RFC1918, ULA,
       CGNAT 100.64.0.0/10, loopback, link-local, multicast, unspecified, reserved).
     - Fails closed on DNS resolution errors or empty DNS responses.
     """
+    if _has_ctrl_or_space(url):
+        raise CampfireError(f"refused {label} URL containing control characters or whitespace")
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").lower()
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username or parsed.password:
         raise CampfireError(f"refused {label} URL containing embedded credentials")
     if not host:
         raise CampfireError(f"refused {label} URL with empty host")
+    try:
+        _effective_port(parsed)
+    except ValueError as exc:
+        raise CampfireError(f"refused {label} URL with invalid port") from exc
     if parsed.scheme == "https":
         pass
     elif parsed.scheme == "http" and allow_loopback and _is_loopback_host(host):
@@ -723,7 +748,8 @@ class CampfireClient:
             except CampfireError:
                 raise
             except (TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
-                msg = self._redact(_CTRL_CHARS_RE.sub(" ", f"{type(exc).__name__}: {exc}").strip()[:256])
+                raw_msg = re.sub(r"\?[^\s'\"\\)]*", "?<redacted>", f"{type(exc).__name__}: {exc}")
+                msg = self._redact(_CTRL_CHARS_RE.sub(" ", raw_msg).strip()[:256])
                 err_obj = CampfireError(f"presigned S3 PUT transport error: {msg}")
                 if attempt + 1 < attempts:
                     time.sleep(self._retry_backoff * (2 ** attempt))
