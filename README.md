@@ -28,8 +28,8 @@ What EXLR8 adds is:
 Decode quality comes from calibrated rounding (GPTQ/LDLQ against real activation statistics).
 
 A pure-PyTorch reference loader for the format is in [`loader/`](loader/). Every file and tensor is listed in [FORMAT.md](FORMAT.md).
-CUDA kernels that decode trellis tiles and run a linear layer straight from the codes are in [`kernels/`](kernels/),
-packaged for Hugging Face's kernel-builder.
+CUDA and AMD ROCm/HIP kernels that decode trellis tiles and run a linear layer straight from the codes are in [`kernels/`](kernels/),
+packaged for Hugging Face's kernel-builder. An AMD ROCm Campfire (protocol v1) quantization worker is in [`exlr8rocm/`](exlr8rocm/) (see [`docs/ROCM.md`](docs/ROCM.md)).
 
 The provider based Python fileset writer is in [`exlr8writer/`](exlr8writer/). It connects to a caller's checkpoint or quantization workflow through a small layer data hook.
 

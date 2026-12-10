@@ -1,0 +1,69 @@
+# Containerized AMD ROCm 7.2 build and runtime for the EXLR8 Campfire worker.
+#
+# Targets RDNA4 (gfx1201, wave32) by default and supports multi-arch builds
+# (e.g. --build-arg AMDGPU_TARGETS="gfx1201;gfx1100;gfx942;gfx90a").
+#
+# Dual-licensed under MIT or Apache-2.0, at your option.
+ARG ROCM_BASE=rocm/dev-ubuntu-24.04:7.2-complete
+FROM ${ROCM_BASE}
+
+ARG AMDGPU_TARGETS="gfx1201"
+ARG BUILD_JOBS="6"
+ARG ENCODER_COMMIT="0000000-unchecked"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROCM_PATH=/opt/rocm \
+    PATH="/opt/rocm/bin:/opt/rocm/llvm/bin:${PATH}" \
+    LD_LIBRARY_PATH="/opt/rocm/lib:/usr/local/lib:${LD_LIBRARY_PATH}" \
+    EXLR8_ROCM_LIB_DIR=/usr/local/lib \
+    EXLR8_ENCODER_COMMIT=${ENCODER_COMMIT} \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    git \
+    hipblas-dev \
+    hipsolver-dev \
+    python3 \
+    python3-pip \
+    python3-setuptools \
+    python3-wheel \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src/exlr8
+COPY pyproject.toml LICENSE-APACHE LICENSE-MIT README.md ./
+COPY exlr8writer ./exlr8writer
+COPY exlr8rocm ./exlr8rocm
+COPY kernels/exlr8_hip ./kernels/exlr8_hip
+COPY schemas ./schemas
+
+# Build both the ROCm HIP encoder (libexlr8_rocm_enc.so) and the C++17 CPU
+# reference encoder (libexlr8_cpu_enc.so) sharing exlr8_enc_common.h.
+RUN cmake -S kernels/exlr8_hip -B /tmp/build-exlr8-hip \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_HIP_COMPILER=/opt/rocm/bin/hipcc \
+        -DEXLR8_ROCM=ON \
+        -DEXLR8_BUILD_CPU=ON \
+        -DEXLR8_HIP_ARCHS="${AMDGPU_TARGETS}" \
+    && cmake --build /tmp/build-exlr8-hip -j "${BUILD_JOBS}" \
+    && install -m 0755 /tmp/build-exlr8-hip/libexlr8_rocm_enc.so /usr/local/lib/libexlr8_rocm_enc.so \
+    && install -m 0755 /tmp/build-exlr8-hip/libexlr8_cpu_enc.so /usr/local/lib/libexlr8_cpu_enc.so \
+    && ldconfig \
+    && rm -rf /tmp/build-exlr8-hip
+
+RUN python3 -m pip install --no-cache-dir --break-system-packages .
+
+# Run as an unprivileged user; mount --key-file (chmod 600) and caches at runtime.
+# Cache/work dirs use sticky 1777 permissions so callers may override --user "$(id -u):$(id -g)"
+# to match host ownership of a 0600 mounted key file.
+RUN useradd -m -u 10001 -s /usr/sbin/nologin exlr8 \
+    && mkdir -p /cache/hf /cache/hess /work \
+    && chmod 1777 /cache /cache/hf /cache/hess /work
+
+USER exlr8
+WORKDIR /work
+
+ENTRYPOINT ["exlr8-rocm-worker"]
+CMD ["--help"]
