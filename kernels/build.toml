@@ -3,7 +3,7 @@ name = "exlr8"
 version = 1
 edition = 6
 license = "MIT OR Apache-2.0"
-backends = ["cuda"]
+backends = ["cuda", "rocm"]
 
 [general.hub]
 repo-id = "kindlingai/exlr8"
@@ -18,3 +18,8 @@ src = [
 language = "cpp-cuda"
 depends = ["torch"]
 src = ["exlr8_cuda/exlr8.cu"]
+
+[kernel.exlr8_rocm]
+language = "cpp-rocm"
+depends = ["torch"]
+src = ["exlr8_hip/exlr8.hip"]

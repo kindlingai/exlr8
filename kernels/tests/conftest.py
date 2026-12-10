@@ -32,6 +32,6 @@ def pytest_configure(config):
 
 @pytest.fixture(scope="session")
 def device() -> torch.device:
-    if torch.version.cuda is None or not torch.cuda.is_available():
-        pytest.skip("the exlr8 kernels need a CUDA device")
+    if (torch.version.cuda is None and torch.version.hip is None) or not torch.cuda.is_available():
+        pytest.skip("the exlr8 kernels need a CUDA or ROCm device")
     return torch.device("cuda")
