@@ -8,7 +8,7 @@ Reference decoder: [`loader/exlr8.py`](loader/exlr8.py).
 |---|---|---|
 | v2 | trellis widths K2-K4 in the mcg codebook, native stores | `exlr8-v2` |
 | v3 | the mul1 and pmcgx codebooks, selected by tensor name | `exlr8-v2` (unchanged) |
-| v4 | widths K0.5-K6 with pair-codebook half widths, the pmul1x codebook, fp16 (`-f16`) codebooks, mixed codebooks, manifest `requires`, [safetensors manifests](#manifest-safetensors) (qheal + optional TP slices), dense codebooks, dense matrices at several widths, dense [matrix descriptions](#matrix-descriptions) in metadata `matrices`, [int8 dense groups](#int8-groups) | `exlr8-v4` |
+| v4 | widths K0.5-K6 with pair-codebook half widths, the pmul1x codebook, fp16 (`-f16`) codebooks, mixed codebooks, manifest `requires`, [safetensors manifests](#manifest-safetensors) (qheal + optional TP slices), dense codebooks, dense matrices at several widths, [dense override subdirectories](#dense-overrides), dense [matrix descriptions](#matrix-descriptions) in metadata `matrices`, [int8 dense groups](#int8-groups) | `exlr8-v4` |
 
 A v4 release writes the v4 strings in every file and manifest. A v4 reader also reads `exlr8-v2` files, whose
 features are a subset; a v2 reader refuses v4 files by their `format`.
@@ -58,6 +58,7 @@ dense/exlr8-dense-LLL.safetensors              every non-expert matrix and vecto
 dense/exlr8-vocab.safetensors                  embed_tokens, lm_head, final norm
 dense/exlr8-extra-NAME.safetensors             tensors outside the decoder layers (vision tower, ...)
 dense/exlr8-split-NAME.pPPP.safetensors        row ranges of one matrix too large for one file
+dense/<OPTION>/<same filenames>                optional per-file dense override subdirectory
 experts/exlr8-layer-LLL.index.safetensors      MoE layers: offsets, side data, checksums, error tables
 experts/exlr8-layer-LLL.kK.safetensors         MoE layers: trellis bytes, one file per stored K (width name)
 experts/exlr8-layer-LLL.STORE.safetensors      MoE layers: native store bytes, one file per native store
@@ -502,6 +503,42 @@ widths. A matrix stored at one width keeps the plain `M.` names, and a manifest 
 
 The vocab file may carry `hf_names`, JSON from its stored names to HF names, when they are not GLM-5.3's.
 
+### Dense overrides
+
+A release may store alternative dense shards in single-level subdirectories under `dense/`, named `dense/<OPTION>/`
+(for example `dense/mxfp8/`, `dense/bf16/`, `dense/bf16-vocab/`), so one repository can serve manifests with
+different dense precisions or formats without duplicating shared files (`exlr8-vocab.safetensors`,
+`exlr8-extra-*.safetensors`, unchanged layers) or splitting repositories.
+
+Each `<OPTION>` must be a single safe path segment matching `[A-Za-z0-9][A-Za-z0-9._-]*` (no `/`, `\`, `..`, or
+leading `.`). Nested subdirectories under `dense/<OPTION>/` are not allowed. An override subdirectory holds only
+the files it replaces (any `exlr8-dense-LLL.safetensors`, `exlr8-dense-<group>-LLL.safetensors`,
+`exlr8-vocab.safetensors`, `exlr8-extra-NAME.safetensors`, `exlr8-split-NAME.pPPP.safetensors`, or
+`exlr8-mtp.safetensors`).
+
+A manifest selects dense override subdirectories through its [`dense`](#manifestsexlr8-manifest-namejson) field:
+
+- `"dense": ["option_1", "option_2"]` — ordered list of `dense/<OPTION>/` subdirectories layered on top of base `dense/`.
+- `"dense": {"L": {"<stored name>": K}}` — existing per-layer multi-width dense selection on base `dense/`.
+- `"dense": {"overrides": ["option_1", "option_2"], "L": {"<stored name>": K}}` — combined form when a manifest uses both subdirectory overrides and per-layer multi-width selection (`"overrides"` never collides with integer layer keys `"L"`).
+
+Rules:
+- **File-level precedence:** Resolution starts from base `dense/` and applies each listed `<OPTION>` in order
+  (`dense/` → `option_1` → `option_2`): **later entries override earlier ones** for any matching filename. Files
+  absent from every listed override subdirectory fall back to base `dense/`.
+- **Fail-closed validation:** Refuse a manifest if `"dense"` is neither an array nor an object, if any option name
+  is invalid or duplicated, or if any listed `dense/<OPTION>/` directory is missing or contains no `.safetensors`
+  files.
+- **Manifest safetensors overlays:** When a `.safetensors` manifest combines dense overrides with tensor overlays
+  (`dense.Lnnn.<name>`, `vocab.<name>`, `extra.<NAME>.<name>`), each namespace addresses the resolved file after
+  applying dense overrides; base checksums are verified against that resolved file before substituting overlay
+  tensors in memory.
+- **Downloaders:** Clients fetching a manifest download only the winning resolved file for each dense filename,
+  skipping overridden base files and unreferenced `dense/<other>/` subdirectories.
+- **Hashes and `set_id`:** Override hashes live at `hashes/dense/<OPTION>/<filename>.sha256` in the same
+  `"<sha256> <bytes>"` format. `set_id` stays over top-level `experts/*` and `dense/*` files so adding a new
+  `dense/<OPTION>/` subdirectory does not invalidate existing manifests or TP index slices.
+
 ### GLM-5.3 release
 
 | matrix | layers | format | sharded side |
@@ -562,7 +599,7 @@ are vectors, stored as-is. The vision tower and aligner are `exlr8-extra-vision`
 | `layers["L"].gate`, `.up` | [E][U] widths per (expert, unit) |
 | `layers["L"].down` | [E] widths, one per expert |
 | `layers["L"].shared` | `{"gate": [U], "up": [U], "down": K}` |
-| `dense["L"]` | `{"<stored name>": K}` for every matrix of `exlr8-dense-LLL` stored at several [widths](#dense-widths); absent when no file has one |
+| `dense` | optional [dense overrides](#dense-overrides) array `["option_1", "option_2"]`, or per-layer multi-width map `{"L": {"<stored name>": K}}` for matrices stored at several [widths](#dense-widths), or combined `{"overrides": [...], "L": {...}}` |
 | `requires` | what an engine needs to serve the manifest, below |
 
 A width is K (a JSON number: `4`, `4.5`), or a native store's name.
@@ -609,9 +646,9 @@ Every tensor in `manifests/exlr8-manifest-NAME.safetensors` belongs to one of fi
 
 | tensor prefix | target | eligible stored names |
 |---|---|---|
-| `dense.Lnnn.<name>` | `dense/exlr8-dense-LLL.safetensors` | any non-matrix vector (norms, biases, sinks), or a stored matrix's scale / side vector (`.suh`, `.svh`, `.s4`, `.s8`, `.scale`, `.e8m0`, including multi-width `M.kK.<suffix>`) |
-| `vocab.<name>` | `dense/exlr8-vocab.safetensors` | same as `dense.Lnnn.<name>` |
-| `extra.<NAME>.<name>` | `dense/exlr8-extra-NAME.safetensors` | same as `dense.Lnnn.<name>` |
+| `dense.Lnnn.<name>` | resolved `exlr8-dense-LLL.safetensors` (after [dense overrides](#dense-overrides)) | any non-matrix vector (norms, biases, sinks), or a stored matrix's scale / side vector (`.suh`, `.svh`, `.s4`, `.s8`, `.scale`, `.e8m0`, including multi-width `M.kK.<suffix>`) |
+| `vocab.<name>` | resolved `exlr8-vocab.safetensors` | same as `dense.Lnnn.<name>` |
+| `extra.<NAME>.<name>` | resolved `exlr8-extra-NAME.safetensors` | same as `dense.Lnnn.<name>` |
 | `experts.Lnnn.<name>` | `experts/exlr8-layer-LLL.index.safetensors` | expert side vectors only: `PkK.gate.su_block`, `PkK.up.su_block`, `PkK.down.sv_block`, `PkK.gate.svh`, `PkK.up.svh`, `PkK.down.suh` |
 | `slices.tpN.<store>.rankR.<tensor>` | TP index slice `(tpN, store, rankR)` | tensor names from [`index-slices/tpN/kK/rankR.safetensors`](#index-slicestpnkkrankrsafetensors) (e.g. `L040.chan`, `L040.block`, or full slice tensors `L040.units`, `L040.offset`, `L040.checksum`, `L040.signs`, `L040.codebook`) |
 

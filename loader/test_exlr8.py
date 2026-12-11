@@ -1308,3 +1308,142 @@ def test_manifest_qheal_safetensors(tmp_path):
     })
     with pytest.raises(ValueError, match="expected"):
         x.load_vocab(str(rel), manifest=x.load_manifest(str(rel), bad_shape))
+
+
+def test_dense_override_subdirectories(tmp_path):
+    """Manifest `dense` array / combined overrides resolve `dense/<OPTION>/` file-by-file (later wins)."""
+    g = torch.Generator().manual_seed(123)
+    rel = tmp_path / "rel"
+    os.makedirs(rel / "dense" / "mxfp8")
+    os.makedirs(rel / "dense" / "bf16_l0")
+    os.makedirs(rel / "dense" / "bf16_vocab")
+    os.makedirs(rel / "manifests")
+
+    meta = {"format": "exlr8-v4", "scheme": "exlr8-trellis-v4", "tensor_prefix": "model.layers."}
+
+    # Base dense/: layer 0 (multi-width k2/k3 trellis), layer 1 (trellis), vocab (fp8 row)
+    base_l0 = {
+        **dense_trellis("self_attn.q_proj.k2", 2, "mcg", g),
+        **dense_trellis("self_attn.q_proj.k3", 3, "pmcgx", g),
+        "input_layernorm.weight": ("BF16", torch.full((128,), 1.0, dtype=torch.bfloat16)),
+    }
+    write_st(str(rel / "dense" / "exlr8-dense-000.safetensors"), base_l0,
+             {**meta, "codebooks": PMCGX_TEXT, "layer": "0"})
+    base_l1 = {
+        **_dense_trellis_side("self_attn.q_proj", 128, 128, 4, 1, g),
+        "input_layernorm.weight": ("BF16", torch.full((128,), 1.5, dtype=torch.bfloat16)),
+    }
+    write_st(str(rel / "dense" / "exlr8-dense-001.safetensors"), base_l1, {**meta, "layer": "1"})
+    base_vocab_norm = torch.full((128,), 1.0, dtype=torch.bfloat16)
+    write_st(str(rel / "dense" / "exlr8-vocab.safetensors"), {
+        "norm.weight": ("BF16", base_vocab_norm),
+    }, meta)
+
+    # dense/mxfp8/: overrides layer 0 and layer 1 with BF16 weights (distinct values), inherits vocab from base dense/
+    mx_l0_w = _dense_bf16("self_attn.q_proj", 128, 128, g)
+    mx_l0_norm = torch.full((128,), 2.0, dtype=torch.bfloat16)
+    write_st(str(rel / "dense" / "mxfp8" / "exlr8-dense-000.safetensors"),
+             {**mx_l0_w, "input_layernorm.weight": ("BF16", mx_l0_norm)}, {**meta, "layer": "0"})
+    mx_l1_w = _dense_bf16("self_attn.q_proj", 128, 128, g)
+    mx_l1_norm = torch.full((128,), 2.5, dtype=torch.bfloat16)
+    write_st(str(rel / "dense" / "mxfp8" / "exlr8-dense-001.safetensors"),
+             {**mx_l1_w, "input_layernorm.weight": ("BF16", mx_l1_norm)}, {**meta, "layer": "1"})
+
+    # dense/bf16_l0/: overrides ONLY layer 0, stacking on top of mxfp8
+    bf_l0_w = _dense_bf16("self_attn.q_proj", 128, 128, g)
+    bf_l0_norm = torch.full((128,), 3.0, dtype=torch.bfloat16)
+    write_st(str(rel / "dense" / "bf16_l0" / "exlr8-dense-000.safetensors"),
+             {**bf_l0_w, "input_layernorm.weight": ("BF16", bf_l0_norm)}, {**meta, "layer": "0"})
+
+    # dense/bf16_vocab/: overrides ONLY vocab
+    ov_vocab_norm = torch.full((128,), 4.0, dtype=torch.bfloat16)
+    write_st(str(rel / "dense" / "bf16_vocab" / "exlr8-vocab.safetensors"), {
+        "norm.weight": ("BF16", ov_vocab_norm),
+    }, meta)
+
+    req = {"trellis": [], "stores": [], "mixing": "none"}
+
+    # 1. Single array override: dense = ["mxfp8"]
+    m_mx = {"format": "exlr8-v4-manifest", "name": "mx", "requires": req, "dense": ["mxfp8"], "layers": {}}
+    with open(rel / "manifests" / "exlr8-manifest-mx.json", "w") as f:
+        json.dump(m_mx, f)
+    lm_mx = x.load_manifest(str(rel), "mx")
+    l0 = x.load_layer(str(rel), lm_mx, 0, dtype=torch.float32, verify=True)
+    l1 = x.load_layer(str(rel), lm_mx, 1, dtype=torch.float32, verify=True)
+    v_mx = x.load_vocab(str(rel), dtype=torch.float32, verify=True, manifest=lm_mx)
+    assert torch.equal(l0["model.layers.0.input_layernorm.weight"], mx_l0_norm)
+    assert torch.equal(l0["model.layers.0.self_attn.q_proj.weight"], mx_l0_w["self_attn.q_proj.bf16"][1].float())
+    assert torch.equal(l1["model.layers.1.input_layernorm.weight"], mx_l1_norm)
+    assert torch.equal(v_mx["model.norm.weight"], base_vocab_norm)  # inherited from base dense/
+
+    # 2. Stacked array overrides: ["mxfp8", "bf16_l0", "bf16_vocab"] (later wins)
+    m_stack = {
+        "format": "exlr8-v4-manifest", "name": "stack", "requires": req,
+        "dense": ["mxfp8", "bf16_l0", "bf16_vocab"], "layers": {},
+    }
+    l0_s = x.load_layer(str(rel), m_stack, 0, dtype=torch.float32, verify=True)
+    l1_s = x.load_layer(str(rel), m_stack, 1, dtype=torch.float32, verify=True)
+    v_s = x.load_vocab(str(rel), dtype=torch.float32, verify=True, manifest=m_stack)
+    assert torch.equal(l0_s["model.layers.0.input_layernorm.weight"], bf_l0_norm)  # bf16_l0 won over mxfp8
+    assert torch.equal(l0_s["model.layers.0.self_attn.q_proj.weight"], bf_l0_w["self_attn.q_proj.bf16"][1].float())
+    assert torch.equal(l1_s["model.layers.1.input_layernorm.weight"], mx_l1_norm)  # fell back to mxfp8
+    assert torch.equal(v_s["model.norm.weight"], ov_vocab_norm)  # bf16_vocab won over base
+
+    # 3. Combined form: overrides + per-layer multi-width selection on untouched base layer 0
+    m_comb = {
+        "format": "exlr8-v4-manifest", "name": "comb", "requires": req,
+        "dense": {"overrides": ["bf16_vocab"], "0": {"self_attn.q_proj": 3}}, "layers": {},
+    }
+    l0_c = x.load_layer(str(rel), m_comb, 0, dtype=torch.float32, verify=True)
+    v_c = x.load_vocab(str(rel), dtype=torch.float32, verify=True, manifest=m_comb)
+    assert torch.equal(l0_c["model.layers.0.input_layernorm.weight"], torch.full((128,), 1.0, dtype=torch.bfloat16))
+    assert torch.equal(v_c["model.norm.weight"], ov_vocab_norm)
+
+    # 4. Safetensors manifest tensor overlays apply to the resolved overridden dense shard
+    qh_ov = {
+        "format": "exlr8-v4-manifest", "name": "qh_mx", "requires": req,
+        "dense": ["mxfp8"], "layers": {},
+    }
+    qh_path = str(rel / "manifests" / "exlr8-manifest-qh_mx.safetensors")
+    write_st(qh_path, {
+        "dense.L000.input_layernorm.weight": ("BF16", torch.full((128,), 9.0, dtype=torch.bfloat16)),
+    }, {"format": "exlr8-v4-manifest", "manifest": json.dumps(qh_ov), "name": "qh_mx"})
+    lm_qh = x.load_manifest(str(rel), "qh_mx")
+    l0_qh = x.load_layer(str(rel), lm_qh, 0, dtype=torch.float32, verify=True)
+    assert torch.equal(l0_qh["model.layers.0.input_layernorm.weight"], torch.full((128,), 9.0, dtype=torch.bfloat16))
+    assert torch.equal(l0_qh["model.layers.0.self_attn.q_proj.weight"], mx_l0_w["self_attn.q_proj.bf16"][1].float())
+
+    # 5. Multi-group / full-model discovery respects overrides and ignores unselected subdirs
+    sd_comb = x.load_dense_model(str(rel), dtype=torch.float32, verify=True, manifest=m_comb)
+    assert torch.equal(sd_comb["model.layers.1.input_layernorm.weight"], torch.full((128,), 1.5, dtype=torch.bfloat16))
+    assert torch.equal(sd_comb["model.norm.weight"], ov_vocab_norm)
+    sd_stack = x.load_dense_model(str(rel), dtype=torch.float32, verify=True, manifest=m_stack)
+    assert torch.equal(sd_stack["model.layers.0.input_layernorm.weight"], bf_l0_norm)
+    assert torch.equal(sd_stack["model.layers.1.input_layernorm.weight"], mx_l1_norm)
+    assert torch.equal(sd_stack["model.norm.weight"], ov_vocab_norm)
+
+
+@pytest.mark.parametrize("bad_dense", [
+    "mxfp8",
+    123,
+    [""],
+    ["."],
+    [".."],
+    [".hidden"],
+    ["a/b"],
+    ["a\\b"],
+    ["mxfp8", "mxfp8"],
+    {"overrides": "mxfp8"},
+    {"bogus_key": {"q": 3}},
+])
+def test_dense_override_validation_refused(bad_dense):
+    with pytest.raises(ValueError):
+        x.dense_overrides({"dense": bad_dense})
+
+
+def test_dense_override_missing_or_empty_dir_refused(tmp_path):
+    os.makedirs(tmp_path / "dense" / "empty_opt")
+    with pytest.raises(FileNotFoundError, match="not found"):
+        x.resolve_dense_file(str(tmp_path), "exlr8-dense-000.safetensors", ["missing_opt"])
+    with pytest.raises(ValueError, match="no .safetensors"):
+        x.resolve_dense_file(str(tmp_path), "exlr8-dense-000.safetensors", ["empty_opt"])
