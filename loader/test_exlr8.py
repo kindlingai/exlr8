@@ -39,6 +39,11 @@ MUL1_F16_TABLE = "85abd370a7531193db8b9df21a70a0a4dd870464ea74d7f33fff5db3213b92
 PMUL1X_F16 = {0: [-510, -510], 1: [242, -104], 74565: [81, 10], 524287: [129, 103], 524288: [-140, -256],
               782069: [-14, 0], 1048575: [-12, 101]}
 PMUL1X_F16_TABLE = "1371509153e88d27e56616f2aadff81a2c3e3c5043f8fd1829606198cc9cd9a8"
+# q7x: state -> the integers of weights 4p..4p + 3, and the sha256 of their table as i8, which exlr8enc's search
+# table also gives
+Q7X = {0: [-3, -3, -3, -3], 1: [2, -2, 0, 1], 74565: [0, 1, 2, -1], 524287: [0, 1, 1, 0], 524288: [-2, 2, 0, 0],
+       782069: [2, -1, 0, 1], 1048575: [-1, 1, 0, 0]}
+Q7X_TABLE = "816e8f1d64a391250e3c851e8af9579e02607a8a2b84ef29c7b735d3e36a25f8"
 # sha256 of the fp16 table and of the E4M3 table (one byte per value)
 TABLES = {
     "mcg": ("95383563929baa9d1ae5de0be22490284382673620bdd85929feea7bdbef04a9",
@@ -67,10 +72,12 @@ TILES = {
     ("pmul1x", 3.5): "90a0efed5e77528e", ("pmul1x", 4): "79d9ba536e499ff0", ("pmul1x", 4.5): "62c17e5462268df4",
     ("pmul1x", 5): "8829e7991f56a46c",
     ("pmul1x-f16", 5.5): "77a36b43b71e4c6b", ("pmul1x-f16", 6): "aebf5b38d2a71e33",
+    ("q7x", 0.75): "60be2fb85e3b169f", ("q7x", 1): "8fd430c22ac032ec", ("q7x", 1.25): "925d3df60388d162",
 }
 WIDTHS = {"mcg": [1, 2, 3, 4, 5], "pmcgx": [k / 2 for k in range(1, 11)],
           "mcg-f16": [1, 2, 3, 4, 5, 6], "mul1-f16": [1, 2, 3, 4, 5, 6], "pmcgx-f16": [k / 2 for k in range(1, 13)],
-          "pmul1x": [k / 2 for k in range(1, 11)], "pmul1x-f16": [k / 2 for k in range(1, 13)]}
+          "pmul1x": [k / 2 for k in range(1, 11)], "pmul1x-f16": [k / 2 for k in range(1, 13)],
+          "q7x": [0.75, 1, 1.25]}
 
 
 def hex16(t):
@@ -147,6 +154,14 @@ def test_pmul1x_gpu_form():
     assert torch.equal(got, (x.pmul1x_byte_sums(w) - 510).float())
 
 
+def test_q7x():
+    for state, n in Q7X.items():
+        assert x.codebook(torch.tensor([state]), "q7x").reshape(-1).tolist() == n
+    v = x.codebook(torch.arange(1 << 20), "q7x")
+    assert sha(v.to(torch.int8).numpy().tobytes()) == Q7X_TABLE
+    assert torch.equal(v.half().float(), v)
+
+
 # ---------------------------------------------------------------- tiles
 
 def tile_bytes(K):
@@ -173,10 +188,11 @@ def spec_decode(raw, K, cb):
         for i in range(end - width, end):
             s = (s << 1) | bits[i % n]
         return s
-    if x.is_pair(cb):
+    if x.is_quad(cb) or x.is_pair(cb):
+        per = 4 if x.is_quad(cb) else 2
         vals = []
-        for p in range(128):
-            vals += x.codebook(torch.tensor([state(int(2 * K) * (p + 1), 20)]), cb).reshape(-1).tolist()
+        for p in range(256 // per):
+            vals += x.codebook(torch.tensor([state(int(per * K) * (p + 1), 20)]), cb).reshape(-1).tolist()
     else:
         vals = [x.codebook(torch.tensor([state(int(K) * (i + 1), 16)]), cb).item() for i in range(256)]
     out = [0.0] * 256
@@ -198,11 +214,12 @@ def test_tiles_match_the_spec_wording(cb):
 # ---------------------------------------------------------------- widths and manifests
 
 def test_widths():
-    assert [x.width_name(k) for k in (0.5, 1, 4, 4.5)] == ["k0p5", "k1", "k4", "k4p5"]
+    assert [x.width_name(k) for k in (0.5, 0.75, 1, 1.25, 4, 4.5)] == ["k0p5", "k0p75", "k1", "k1p25", "k4", "k4p5"]
     for cb, ks in WIDTHS.items():
         for k in ks:
             x.check_width(k, cb)
-    for k, cb in ((4.5, "mcg"), (0.5, "mul1"), (6, "mcg"), (6, "pmcgx"), (6.5, "pmcgx-f16"), (0, "pmcgx")):
+    for k, cb in ((4.5, "mcg"), (0.5, "mul1"), (6, "mcg"), (6, "pmcgx"), (6.5, "pmcgx-f16"), (0, "pmcgx"),
+                  (0.75, "pmcgx"), (1.25, "mcg"), (1.5, "q7x"), (2, "q7x")):
         with pytest.raises(ValueError):
             x.check_width(k, cb)
 
@@ -213,10 +230,11 @@ def requires(**kw):
 
 def test_requires():
     x.check_requires({"format": "exlr8-v2-manifest"})
-    x.check_requires(requires(trellis=["k2 mul1", "k4p5 pmcgx", "k6 mcg-f16", "k0p5 pmcgx"], stores=["mxfp4"],
-                              mixing="expert"))
+    x.check_requires(requires(trellis=["k2 mul1", "k4p5 pmcgx", "k6 mcg-f16", "k0p5 pmcgx", "k0p75 q7x"],
+                              stores=["mxfp4"], mixing="expert"))
     for bad in (requires(trellis=["k4p5 mcg"]), requires(trellis=["k6 mul1"]), requires(trellis=["k4 nope"]),
-                requires(trellis=["k4.5 pmcgx"]), requires(stores=["int3"]), requires(mixing="some"),
+                requires(trellis=["k4.5 pmcgx"]), requires(trellis=["k2 q7x"]), requires(trellis=["k1p250 q7x"]),
+                requires(stores=["int3"]), requires(mixing="some"),
                 {"format": "exlr8-v4-manifest"}, {"format": "exlr8-v3-manifest"}):
         with pytest.raises(ValueError):
             x.check_requires(bad)
@@ -344,7 +362,7 @@ def dense_trellis(base, K, cb, g):
     suh, svh = torch.randn(inp, generator=g).half(), torch.randn(out, generator=g).half()
     sums = [x.xxh64(ent[b], svh[128 * b:128 * b + 128], suh) for b in range(out // 128)]
     name = f"{base}.trellis" + ("" if cb == "mcg" else f".{cb}")
-    return {f"{base}.record": torch.tensor([x.TRELLIS, out, inp, K, 1, 128, 0, 1]),
+    return {f"{base}.record": torch.tensor([x.TRELLIS, out, inp, x.legacy_width(K), 1, 128, 0, 1]),
             f"{base}.checksum": ("U64", torch.tensor([c - 2 ** 64 if c >= 2 ** 63 else c for c in sums])),
             name: ent, f"{base}.suh": suh, f"{base}.svh": svh}
 
@@ -449,7 +467,8 @@ def test_int8_groups_refused(change):
         x.decode_dense(rec, data)
 
 
-@pytest.mark.parametrize("text, kind", [("trellis k4", (x.TRELLIS, 4)), ("trellis k4p5", (x.TRELLIS, -9)),
+@pytest.mark.parametrize("text, kind", [("trellis k4", (x.TRELLIS, 4)), ("trellis k4p5", (x.TRELLIS, 4.5)),
+                                        ("trellis k0p75", (x.TRELLIS, 0.75)),
                                         ("row-trellis k2", (x.ROWS, 2)), ("int8 g16", (x.INT8, 16)),
                                         ("int4 g32", (x.INT4, 0)), ("mxfp8", (x.MXFP8, 0)),
                                         ("fp8 b128", (x.FP8_BLOCK, 0)), ("fp8 b32", (x.FP8_B32, 0)),
@@ -458,7 +477,8 @@ def test_format_strings(text, kind):
     assert x.parse_format(text) == kind
 
 
-@pytest.mark.parametrize("text", ["int8 g48", "int8 g256", "trellis", "MXFP8", "fp8 block", "int4 g64", ""])
+@pytest.mark.parametrize("text", ["int8 g48", "int8 g256", "trellis", "MXFP8", "fp8 block", "int4 g64", "",
+                                  "trellis k0.75", "trellis k04"])
 def test_format_strings_refused(text):
     with pytest.raises(ValueError):
         x.parse_format(text)
@@ -482,6 +502,25 @@ def test_matrices_match_legacy_fields(tmp_path):
     got = x.load_layer(str(tmp_path / "b"), {"layers": {}, "dense": {"0": {"q_proj": 3}}}, 0, torch.float32,
                        verify=True)
     assert got.keys() == want.keys() and all(torch.equal(got[k], want[k]) for k in got)
+
+
+@pytest.mark.parametrize("field3", [0, -103])
+def test_q7x_dense_width_from_format_string(tmp_path, field3):
+    """A K0.75 matrix has no legacy width: `matrices` gives it, and record field 3 must be 0."""
+    t = dense_trellis("o_proj", 0.75, "q7x", torch.Generator().manual_seed(6))
+    t["o_proj.record"][3] = field3
+    matrices = {"o_proj": {"format": "trellis k0p75", "side": "out", "unit": 128, "solve": "hessian"}}
+    os.makedirs(tmp_path / "dense")
+    write_st(str(tmp_path / "dense" / "exlr8-dense-000.safetensors"), t,
+             {**DENSE_META, "codebooks": "q7x V4 L20 0x13755EC1 0xF8D9B559, E4M3 rounding",
+              "matrices": json.dumps(matrices)})
+    if field3:
+        with pytest.raises(ValueError):
+            x.load_layer(str(tmp_path), {"layers": {}}, 0, torch.float32, verify=True)
+        return
+    got = x.load_layer(str(tmp_path), {"layers": {}}, 0, torch.float32, verify=True)
+    data = {"trellis": t["o_proj.trellis.q7x"], "suh": t["o_proj.suh"], "svh": t["o_proj.svh"]}
+    assert torch.equal(got["m.0.o_proj.weight"], x.decode_dense(t["o_proj.record"], data, cb="q7x", K=0.75))
 
 
 @pytest.mark.parametrize("change", ["missing", "unknown", "extra", "code", "side", "unit", "solve", "v2", "none",
