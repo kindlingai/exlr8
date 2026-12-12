@@ -864,6 +864,7 @@ def _load_manifest_safetensors(path):
     if "set_id" in f.meta and "set_id" in m and f.meta["set_id"] != m["set_id"]:
         raise ValueError(f"{f.path}: manifest set_id {f.meta['set_id']!r} != {m['set_id']!r}")
     check_requires(m)
+    dense_overrides(m)
     m["_manifest_path"] = os.path.realpath(path)
     return m
 
@@ -895,7 +896,78 @@ def load_manifest(root, name):
     with open(path) as f:
         m = json.load(f)
     check_requires(m)
+    dense_overrides(m)
     return m
+
+
+_DENSE_OPT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _parse_dense_override_list(raw):
+    if not isinstance(raw, list):
+        raise ValueError("manifest dense overrides must be a list of subdirectory names")
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str) or not _DENSE_OPT_RE.fullmatch(item):
+            raise ValueError(f"invalid dense override name {item!r}")
+        if item in seen:
+            raise ValueError(f"duplicate dense override {item!r}")
+        seen.add(item)
+        out.append(item)
+    return out
+
+
+def dense_overrides(manifest):
+    """Ordered `dense/<OPTION>/` override subdirectory names from a manifest (`FORMAT.md` "Dense overrides")."""
+    if not manifest:
+        return []
+    d = manifest.get("dense")
+    if d is None:
+        return []
+    if isinstance(d, list):
+        return _parse_dense_override_list(d)
+    if isinstance(d, dict):
+        overrides = []
+        for k, v in d.items():
+            if k == "overrides":
+                overrides = _parse_dense_override_list(v)
+            elif not (isinstance(k, str) and k.isdigit()):
+                raise ValueError(f"invalid manifest dense key {k!r}")
+        return overrides
+    raise ValueError("manifest 'dense' must be a list of override names or a layer map")
+
+
+def dense_widths(manifest, L):
+    """Per-matrix dense width selections for layer `L` from a manifest, or `None`."""
+    dense_overrides(manifest)
+    d = manifest.get("dense") if manifest else None
+    if isinstance(d, dict):
+        return d.get(str(L))
+    return None
+
+
+def _check_dense_override_dirs(root, overrides):
+    for opt in overrides:
+        d = os.path.join(root, "dense", opt)
+        if not os.path.isdir(d):
+            raise FileNotFoundError(f"dense override directory not found: {d}")
+        has_st = any(
+            fn.endswith(".safetensors") and os.path.isfile(os.path.join(d, fn))
+            for fn in os.listdir(d)
+        )
+        if not has_st:
+            raise ValueError(f"dense override directory has no .safetensors files: {d}")
+
+
+def resolve_dense_file(root, filename, overrides):
+    """Resolve `filename` through base `dense/` and ordered `dense/<OPTION>/` overrides (later wins)."""
+    _check_dense_override_dirs(root, overrides)
+    for opt in reversed(overrides):
+        cand = os.path.join(root, "dense", opt, filename)
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(root, "dense", filename)
 
 
 QHEAL_DENSE_SCALES = frozenset({"suh", "svh", "s4", "s8", "scale", "e8m0"})
@@ -961,9 +1033,10 @@ def load_layer(root, manifest, L, dtype=torch.bfloat16, device="cpu", verify=Fal
     """Every tensor of layer L under its HF names; experts at the manifest's widths. With raw, experts in a native
     store come back as the source's (weight, scale)."""
     qheal = load_qheal(root, manifest)
-    f = SafeFile(os.path.join(root, "dense", f"exlr8-dense-{L:03d}.safetensors"))
+    overrides = dense_overrides(manifest)
+    f = SafeFile(resolve_dense_file(root, f"exlr8-dense-{L:03d}.safetensors", overrides))
     pre = f.meta.get("hf_prefix") or f"{f.meta.get('tensor_prefix', GLM53['tensor_prefix'])}{L}."
-    widths = manifest.get("dense", {}).get(str(L))
+    widths = dense_widths(manifest, L)
     out = load_matrices(f, lambda n: pre + n, dtype, device, verify, raw, widths, qheal=qheal.get(f"dense.L{L:03d}"))
     m = manifest["layers"].get(str(L))
     if m is None:                    # a dense MLP layer: no experts
@@ -1018,8 +1091,9 @@ def _dense_prefix(f):
 
 
 def load_vocab(root, dtype=torch.bfloat16, device="cpu", verify=False, raw=False, manifest=None):
-    path = os.path.join(root, "dense", "exlr8-vocab.safetensors")
-    if not os.path.isfile(path):
+    overrides = dense_overrides(manifest) if manifest else []
+    path = resolve_dense_file(root, "exlr8-vocab.safetensors", overrides)
+    if not overrides and not os.path.isfile(path):
         alt = os.path.join(root, "exlr8-vocab.safetensors")
         if os.path.isfile(alt):
             path = alt
@@ -1030,40 +1104,48 @@ def load_vocab(root, dtype=torch.bfloat16, device="cpu", verify=False, raw=False
     return load_matrices(f, lambda n: names.get(n, n), dtype, device, verify, raw, qheal=qheal)
 
 
-def _discover_dense_files(root):
+def _discover_dense_files(root, overrides=()):
     def find_files(d):
         if not os.path.isdir(d):
-            return []
-        return sorted(
-            os.path.join(d, n) for n in os.listdir(d)
-            if n.endswith(".safetensors") and (n.startswith("exlr8-dense-") or n == "exlr8-vocab.safetensors")
-        )
+            return {}
+        return {
+            n: os.path.join(d, n) for n in sorted(os.listdir(d))
+            if n.endswith(".safetensors") and os.path.isfile(os.path.join(d, n))
+            and (n.startswith("exlr8-dense-") or n == "exlr8-vocab.safetensors")
+        }
 
-    files = find_files(os.path.join(root, "dense"))
-    if not files:
-        files = find_files(root)
+    by_name = find_files(os.path.join(root, "dense"))
+    if not by_name:
+        by_name = find_files(root)
     else:
-        has_vocab = any(os.path.basename(p) == "exlr8-vocab.safetensors" for p in files)
-        has_dense = any(os.path.basename(p).startswith("exlr8-dense-") for p in files)
+        has_vocab = "exlr8-vocab.safetensors" in by_name
+        has_dense = any(n.startswith("exlr8-dense-") for n in by_name)
         if not has_vocab:
             root_vocab = os.path.join(root, "exlr8-vocab.safetensors")
             if os.path.isfile(root_vocab):
-                files.append(root_vocab)
+                by_name["exlr8-vocab.safetensors"] = root_vocab
         if not has_dense:
-            files.extend(p for p in find_files(root) if os.path.basename(p).startswith("exlr8-dense-"))
-        files.sort()
+            for n, p in find_files(root).items():
+                if n.startswith("exlr8-dense-"):
+                    by_name.setdefault(n, p)
+    if overrides:
+        _check_dense_override_dirs(root, overrides)
+        for opt in overrides:
+            by_name.update(find_files(os.path.join(root, "dense", opt)))
+    files = [by_name[n] for n in sorted(by_name)]
     if not files:
         raise FileNotFoundError(f"{root}: no exlr8-dense-*.safetensors or exlr8-vocab.safetensors found")
     return files
 
 
-def load_dense_model(root, dtype=torch.bfloat16, device="cpu", verify=False):
+def load_dense_model(root, dtype=torch.bfloat16, device="cpu", verify=False, manifest=None):
     """Decode a multi-group dense release directory (exlr8-dense-<group>-LLL.safetensors and exlr8-vocab.safetensors,
     checked under root/dense/ first then root/, including split dense/ + root vocab layouts) into
     {hf_tensor_name: tensor} on CPU. Maps stored names to HF names using model_profile, group and layer metadata
     (preserved by strip_meta.py), supporting embedding_gemma2, qwen3_vl, fish_omni and single-group glm dense releases.
     device is the compute device used during decoding."""
-    files = _discover_dense_files(root)
+    overrides = dense_overrides(manifest) if manifest else []
+    files = _discover_dense_files(root, overrides=overrides)
 
     out, seen_profile = {}, None
     for path in files:
@@ -1080,7 +1162,8 @@ def load_dense_model(root, dtype=torch.bfloat16, device="cpu", verify=False):
             tensors = load_matrices(f, lambda n: names.get(n, n), dtype, device, verify)
         elif contents in ("dense", None):
             pre = _dense_prefix(f)
-            tensors = load_matrices(f, lambda n: pre + n, dtype, device, verify)
+            widths = dense_widths(manifest, int(f.meta["layer"])) if (manifest and "layer" in f.meta) else None
+            tensors = load_matrices(f, lambda n: pre + n, dtype, device, verify, widths=widths)
         else:
             raise ValueError(f"{f.path}: unexpected contents metadata {contents!r}")
         dup = set(out) & set(tensors)
@@ -1155,8 +1238,6 @@ def load_drama3(root, manifest_name=None, dtype=torch.bfloat16, device="cpu", ve
     For each backbone layer L, routed + shared experts are decoded from `experts/exlr8-layer-LLL.*` using
     `manifest_name` when present, and otherwise from the `experts` dense group (`exlr8-dense-experts-LLL.safetensors`).
     """
-    files = _discover_dense_files(root)
-
     # Discover trellis expert layers under root/experts/
     experts_dir = os.path.join(root, "experts")
     trellis_layers = set()
@@ -1169,11 +1250,14 @@ def load_drama3(root, manifest_name=None, dtype=torch.bfloat16, device="cpu", ve
     manifest = None
     if isinstance(manifest_name, dict):
         check_requires(manifest_name)
+        dense_overrides(manifest_name)
         manifest = manifest_name
     elif manifest_name is not None:
         manifest = load_manifest(root, manifest_name)
     elif trellis_layers:
         raise ValueError(f"{root}: experts/ has layers {sorted(trellis_layers)[:8]} but manifest_name is None")
+
+    files = _discover_dense_files(root, overrides=dense_overrides(manifest) if manifest else ())
 
     out = {}
     for path in files:
@@ -1215,7 +1299,7 @@ def load_drama3(root, manifest_name=None, dtype=torch.bfloat16, device="cpu", ve
 def main():
     ap = argparse.ArgumentParser(description="Decode one exlr8 v2 or v4 layer into HF tensors.")
     ap.add_argument("dir", help="the release directory (experts/, dense/, manifests/)")
-    ap.add_argument("--manifest", default="home",
+    ap.add_argument("--manifest", default=None,
                     help="home, down1, up1, bit225, bit243, bit260, bit325, bit338, or a manifest file")
     ap.add_argument("--layer", required=True, help="layer number, or vocab")
     ap.add_argument("--out", help="write the tensors to this safetensors file")
@@ -1226,10 +1310,11 @@ def main():
     a = ap.parse_args()
     dtype = torch.bfloat16 if a.dtype == "bf16" else torch.float32
     if a.layer == "vocab":
-        tensors = load_vocab(a.dir, dtype, a.device, a.verify, a.raw)
+        m = load_manifest(a.dir, a.manifest) if a.manifest else None
+        tensors = load_vocab(a.dir, dtype, a.device, a.verify, a.raw, manifest=m)
     else:
-        tensors = load_layer(a.dir, load_manifest(a.dir, a.manifest), int(a.layer), dtype, a.device, a.verify,
-                             a.raw)
+        tensors = load_layer(a.dir, load_manifest(a.dir, a.manifest or "home"), int(a.layer), dtype, a.device,
+                             a.verify, a.raw)
         splits = sorted(n for n in os.listdir(os.path.join(a.dir, "dense"))
                         if n.startswith(f"exlr8-split-{int(a.layer):03d}."))
         for n in splits:
