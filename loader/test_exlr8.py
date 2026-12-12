@@ -1158,7 +1158,7 @@ def test_load_drama3_two_layer_release(tmp_path):
     assert torch.equal(sd_hyb["model.language_model.layers.1.mlp.experts.w2_weight"][1], want1_h["down"][1])
 
 
-def test_manifest_qheal_safetensors(tmp_path):
+def test_manifest_overrides_safetensors(tmp_path):
     g = torch.Generator().manual_seed(42)
     rel = tmp_path / "rel"
     os.makedirs(rel / "dense")
@@ -1194,15 +1194,15 @@ def test_manifest_qheal_safetensors(tmp_path):
     base_vocab = x.load_vocab(str(rel), dtype=torch.float32, verify=True, manifest=loaded_base)
     assert x.load_manifest_slices(loaded_base, 2, "k4", 0) == {}
 
-    # Build a single-file safetensors manifest (exlr8-manifest-qh225.safetensors) with qheal overrides + bundled slices
+    # Build a single-file safetensors manifest (exlr8-manifest-ov225.safetensors) with manifest overrides + bundled slices
     idx_sf = x.SafeFile(str(rel / "experts" / "exlr8-layer-000.index.safetensors"))
     gate_svh_2x = (idx_sf.get("k4.gate.svh").float() * 2.0).to(torch.float16)
     q_svh_2x = (q_proj["self_attn.q_proj.svh"].float() * 2.0).to(torch.float16)
     slice_chan = torch.ones((2, 3, 128), dtype=torch.float16)
     slice_block = torch.full((3, 3, 1), 0.5, dtype=torch.float16)
-    qh_meta_obj = {**base_manifest, "name": "qh225"}
-    qh_path = str(rel / "manifests" / "exlr8-manifest-qh225.safetensors")
-    write_st(qh_path, {
+    ov_meta_obj = {**base_manifest, "name": "ov225"}
+    ov_path = str(rel / "manifests" / "exlr8-manifest-ov225.safetensors")
+    write_st(ov_path, {
         "dense.L000.input_layernorm.weight": ("BF16", norm_base * 2.0),
         "dense.L000.self_attn.q_proj.svh": ("F16", q_svh_2x),
         "vocab.norm.weight": ("BF16", vnorm_base * 3.0),
@@ -1211,38 +1211,38 @@ def test_manifest_qheal_safetensors(tmp_path):
         "slices.tp2.k4.rank0.L000.block": ("F16", slice_block),
     }, {
         "format": "exlr8-v4-manifest",
-        "manifest": json.dumps(qh_meta_obj),
-        "name": "qh225",
+        "manifest": json.dumps(ov_meta_obj),
+        "name": "ov225",
         "set_id": "abc123",
     })
 
-    q_manifest = x.load_manifest(str(rel), "qh225")
-    assert q_manifest["name"] == "qh225"
-    healed_layer = x.load_layer(str(rel), q_manifest, 0, dtype=torch.float32, verify=True)
-    healed_vocab = x.load_vocab(str(rel), dtype=torch.float32, verify=True, manifest=q_manifest)
+    ov_manifest = x.load_manifest(str(rel), "ov225")
+    assert ov_manifest["name"] == "ov225"
+    overridden_layer = x.load_layer(str(rel), ov_manifest, 0, dtype=torch.float32, verify=True)
+    overridden_vocab = x.load_vocab(str(rel), dtype=torch.float32, verify=True, manifest=ov_manifest)
 
-    assert torch.equal(healed_layer["model.layers.0.input_layernorm.weight"], norm_base * 2.0)
-    assert torch.allclose(healed_layer["model.layers.0.self_attn.q_proj.weight"],
+    assert torch.equal(overridden_layer["model.layers.0.input_layernorm.weight"], norm_base * 2.0)
+    assert torch.allclose(overridden_layer["model.layers.0.self_attn.q_proj.weight"],
                           base_layer["model.layers.0.self_attn.q_proj.weight"] * 2.0, atol=1e-4)
-    assert torch.allclose(healed_layer["model.layers.0.mlp.experts.0.gate_proj.weight"],
+    assert torch.allclose(overridden_layer["model.layers.0.mlp.experts.0.gate_proj.weight"],
                           base_layer["model.layers.0.mlp.experts.0.gate_proj.weight"] * 2.0, atol=1e-4)
-    assert torch.equal(healed_layer["model.layers.0.mlp.experts.0.up_proj.weight"],
+    assert torch.equal(overridden_layer["model.layers.0.mlp.experts.0.up_proj.weight"],
                        base_layer["model.layers.0.mlp.experts.0.up_proj.weight"])
-    assert torch.equal(healed_vocab["model.norm.weight"], vnorm_base * 3.0)
+    assert torch.equal(overridden_vocab["model.norm.weight"], vnorm_base * 3.0)
 
     # Bundled TP index slices readable directly from the manifest safetensors file
-    sl0 = x.load_manifest_slices(q_manifest, 2, "k4", 0)
+    sl0 = x.load_manifest_slices(ov_manifest, 2, "k4", 0)
     assert set(sl0) == {"L000.chan", "L000.block"}
     assert torch.equal(sl0["L000.chan"], slice_chan)
     assert torch.equal(sl0["L000.block"], slice_block)
-    assert x.load_manifest_slices(q_manifest, 2, "k4", 1) == {}
+    assert x.load_manifest_slices(ov_manifest, 2, "k4", 1) == {}
 
     # Ambiguous same-name .json + .safetensors refused
-    with open(rel / "manifests" / "exlr8-manifest-qh225.json", "w") as f:
-        json.dump(qh_meta_obj, f)
+    with open(rel / "manifests" / "exlr8-manifest-ov225.json", "w") as f:
+        json.dump(ov_meta_obj, f)
     with pytest.raises(ValueError, match="ambiguous manifest"):
-        x.load_manifest(str(rel), "qh225")
-    os.remove(rel / "manifests" / "exlr8-manifest-qh225.json")
+        x.load_manifest(str(rel), "ov225")
+    os.remove(rel / "manifests" / "exlr8-manifest-ov225.json")
 
     # Wrong format, missing manifest JSON, mismatched name or set_id refused
     bad_fmt = str(rel / "manifests" / "exlr8-manifest-badfmt.safetensors")
@@ -1257,14 +1257,14 @@ def test_manifest_qheal_safetensors(tmp_path):
 
     bad_name = str(rel / "manifests" / "exlr8-manifest-badname.safetensors")
     write_st(bad_name, {"vocab.norm.weight": ("BF16", vnorm_base)}, {
-        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj), "name": "bit325",
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(ov_meta_obj), "name": "bit325",
     })
     with pytest.raises(ValueError, match="manifest name"):
         x.load_manifest(str(rel), bad_name)
 
     bad_set = str(rel / "manifests" / "exlr8-manifest-badset.safetensors")
     write_st(bad_set, {"vocab.norm.weight": ("BF16", vnorm_base)}, {
-        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj), "set_id": "different",
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(ov_meta_obj), "set_id": "different",
     })
     with pytest.raises(ValueError, match="manifest set_id"):
         x.load_manifest(str(rel), bad_set)
@@ -1274,29 +1274,29 @@ def test_manifest_qheal_safetensors(tmp_path):
     nan_norm[0] = float("nan")
     bad_nan = str(rel / "manifests" / "exlr8-manifest-badnan.safetensors")
     write_st(bad_nan, {"vocab.norm.weight": ("BF16", nan_norm)}, {
-        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj),
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(ov_meta_obj),
     })
     with pytest.raises(ValueError, match="non-finite"):
-        x.load_qheal(str(rel), x.load_manifest(str(rel), bad_nan))
+        x.load_manifest_overrides(str(rel), x.load_manifest(str(rel), bad_nan))
 
     bad_ns = str(rel / "manifests" / "exlr8-manifest-badns.safetensors")
     write_st(bad_ns, {"unknown.foo": ("BF16", vnorm_base)}, {
-        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj),
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(ov_meta_obj),
     })
     with pytest.raises(ValueError, match="invalid manifest tensor namespace"):
-        x.load_qheal(str(rel), x.load_manifest(str(rel), bad_ns))
+        x.load_manifest_overrides(str(rel), x.load_manifest(str(rel), bad_ns))
 
     # Disallowed discrete code / sign tensor override refused
     bad_code = str(rel / "manifests" / "exlr8-manifest-badcode.safetensors")
     write_st(bad_code, {"dense.L000.self_attn.q_proj.trellis": q_proj["self_attn.q_proj.trellis"]}, {
-        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj),
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(ov_meta_obj),
     })
     with pytest.raises(ValueError, match="not an eligible dense scale"):
         x.load_layer(str(rel), x.load_manifest(str(rel), bad_code), 0)
 
     bad_sign = str(rel / "manifests" / "exlr8-manifest-badsign.safetensors")
     write_st(bad_sign, {"experts.L000.signs.in": ("I8", idx_sf.get("signs.in"))}, {
-        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj),
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(ov_meta_obj),
     })
     with pytest.raises(ValueError, match="not an eligible expert side vector"):
         x.load_layer(str(rel), x.load_manifest(str(rel), bad_sign), 0)
@@ -1304,7 +1304,7 @@ def test_manifest_qheal_safetensors(tmp_path):
     # Shape mismatch refused
     bad_shape = str(rel / "manifests" / "exlr8-manifest-badshape.safetensors")
     write_st(bad_shape, {"vocab.norm.weight": ("BF16", torch.ones(64, dtype=torch.bfloat16))}, {
-        "format": "exlr8-v4-manifest", "manifest": json.dumps(qh_meta_obj),
+        "format": "exlr8-v4-manifest", "manifest": json.dumps(ov_meta_obj),
     })
     with pytest.raises(ValueError, match="expected"):
         x.load_vocab(str(rel), manifest=x.load_manifest(str(rel), bad_shape))
@@ -1400,18 +1400,18 @@ def test_dense_override_subdirectories(tmp_path):
     assert torch.equal(v_c["model.norm.weight"], ov_vocab_norm)
 
     # 4. Safetensors manifest tensor overlays apply to the resolved overridden dense shard
-    qh_ov = {
-        "format": "exlr8-v4-manifest", "name": "qh_mx", "requires": req,
+    ov_mx = {
+        "format": "exlr8-v4-manifest", "name": "ov_mx", "requires": req,
         "dense": ["mxfp8"], "layers": {},
     }
-    qh_path = str(rel / "manifests" / "exlr8-manifest-qh_mx.safetensors")
-    write_st(qh_path, {
+    ov_path = str(rel / "manifests" / "exlr8-manifest-ov_mx.safetensors")
+    write_st(ov_path, {
         "dense.L000.input_layernorm.weight": ("BF16", torch.full((128,), 9.0, dtype=torch.bfloat16)),
-    }, {"format": "exlr8-v4-manifest", "manifest": json.dumps(qh_ov), "name": "qh_mx"})
-    lm_qh = x.load_manifest(str(rel), "qh_mx")
-    l0_qh = x.load_layer(str(rel), lm_qh, 0, dtype=torch.float32, verify=True)
-    assert torch.equal(l0_qh["model.layers.0.input_layernorm.weight"], torch.full((128,), 9.0, dtype=torch.bfloat16))
-    assert torch.equal(l0_qh["model.layers.0.self_attn.q_proj.weight"], mx_l0_w["self_attn.q_proj.bf16"][1].float())
+    }, {"format": "exlr8-v4-manifest", "manifest": json.dumps(ov_mx), "name": "ov_mx"})
+    lm_ov = x.load_manifest(str(rel), "ov_mx")
+    l0_ov = x.load_layer(str(rel), lm_ov, 0, dtype=torch.float32, verify=True)
+    assert torch.equal(l0_ov["model.layers.0.input_layernorm.weight"], torch.full((128,), 9.0, dtype=torch.bfloat16))
+    assert torch.equal(l0_ov["model.layers.0.self_attn.q_proj.weight"], mx_l0_w["self_attn.q_proj.bf16"][1].float())
 
     # 5. Multi-group / full-model discovery respects overrides and ignores unselected subdirs
     sd_comb = x.load_dense_model(str(rel), dtype=torch.float32, verify=True, manifest=m_comb)

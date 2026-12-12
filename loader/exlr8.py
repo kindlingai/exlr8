@@ -405,7 +405,7 @@ def decode_native(codes, scales, store):
 class ExpertLayer:
     """One MoE layer's index file and its per-width trellis and native store files."""
 
-    def __init__(self, root, L, device="cpu", qheal=None):
+    def __init__(self, root, L, device="cpu", manifest_overrides=None):
         self.L, self.device = L, device
         base = os.path.join(root, "experts", f"exlr8-layer-{L:03d}")
         self.index = SafeFile(base + ".index.safetensors")
@@ -419,14 +419,16 @@ class ExpertLayer:
         self.shared_widths = _widths(meta["shared_widths"]) + _stores(meta.get("shared_stores"))
         self.files = {}
         self.base = base
-        self.qheal = {}
-        if qheal:
-            for name, ov in qheal.items():
-                if not QHEAL_EXPERT_RE.match(name):
-                    raise ValueError(f"qheal experts.L{L:03d}.{name}: not an eligible expert side vector")
+        self.manifest_overrides = {}
+        if manifest_overrides:
+            for name, ov in manifest_overrides.items():
+                if not MANIFEST_OVERRIDE_EXPERT_RE.match(name):
+                    raise ValueError(f"manifest override experts.L{L:03d}.{name}: not an eligible expert side vector")
                 if name not in self.t:
-                    raise ValueError(f"qheal experts.L{L:03d}.{name}: absent from {self.index.path}")
-                self.qheal[name] = _check_qheal_tensor(self.t[name], ov, f"experts.L{L:03d}.{name}")
+                    raise ValueError(f"manifest override experts.L{L:03d}.{name}: absent from {self.index.path}")
+                self.manifest_overrides[name] = _check_manifest_override_tensor(
+                    self.t[name], ov, f"experts.L{L:03d}.{name}"
+                )
 
     def trellis_file(self, K):
         """(file, codebook, mixed) for width K: mixed is None, or for a mixed file {"names": codebook by id,
@@ -500,10 +502,10 @@ class ExpertLayer:
             got = xxh64(raw, chan, block, *extra)
             if got != want:
                 raise ValueError(f"layer {self.L} expert {e} {p} half {h} K{K}: checksum {got:#x}, expected {want:#x}")
-        if chan_k in self.qheal:
-            chan = self.qheal[chan_k][j, c]
-        if block_k in self.qheal:
-            block = self.qheal[block_k][j]
+        if chan_k in self.manifest_overrides:
+            chan = self.manifest_overrides[chan_k][j, c]
+        if block_k in self.manifest_overrides:
+            block = self.manifest_overrides[block_k][j]
         raw, chan, block = raw.to(self.device), chan.to(self.device), block.float().to(self.device)
         if p == "down":
             T = tiles_in_major(raw, K, self.H, cb)
@@ -756,21 +758,23 @@ def dense_matrices(f, widths=None):
     return mats, owned
 
 
-def load_matrices(f, prefix, dtype, device, verify, raw=False, widths=None, qheal=None):
+def load_matrices(f, prefix, dtype, device, verify, raw=False, widths=None, manifest_overrides=None):
     """Every tensor of a dense or vocabulary file: matrices decoded (by their records), vectors as stored. widths:
     the manifest's `dense` entry for this file. With raw, FP8 32x32 block matrices come back as the source's
     (weight, scale), MXFP8 as (weight, scale) too, and BF16 as stored."""
     mats, owned = dense_matrices(f, widths)
     matrices = file_matrices(f)
-    qheal = qheal or {}
-    if qheal:
+    manifest_overrides = manifest_overrides or {}
+    if manifest_overrides:
         all_names = set(f.names())
-        eligible_scales = {n for _, _, data in mats.values() for s, n in data.items() if s in QHEAL_DENSE_SCALES}
-        for name in qheal:
+        eligible_scales = {
+            n for _, _, data in mats.values() for s, n in data.items() if s in MANIFEST_OVERRIDE_DENSE_SCALES
+        }
+        for name in manifest_overrides:
             if name not in all_names:
-                raise ValueError(f"qheal {name}: absent from {f.path}")
+                raise ValueError(f"manifest override {name}: absent from {f.path}")
             if name in owned and name not in eligible_scales:
-                raise ValueError(f"qheal {name}: not an eligible dense scale or vector in {f.path}")
+                raise ValueError(f"manifest override {name}: not an eligible dense scale or vector in {f.path}")
     out = {}
     for m, (base, cb, data) in mats.items():
         rec = matrix_record(f, base, matrices)
@@ -780,10 +784,10 @@ def load_matrices(f, prefix, dtype, device, verify, raw=False, widths=None, qhea
             want = [int(v) & (2 ** 64 - 1) for v in f.get(base + ".checksum")]
             if dense_checksums(rec, t) != want:
                 raise ValueError(f"{f.path}: {base} checksum mismatch")
-        if qheal:
+        if manifest_overrides:
             for s, n in data.items():
-                if n in qheal:
-                    t[s] = _check_qheal_tensor(t[s], qheal[n], f"{f.path}:{n}")
+                if n in manifest_overrides:
+                    t[s] = _check_manifest_override_tensor(t[s], manifest_overrides[n], f"{f.path}:{n}")
         if raw and fmt in (FP8_B32, MXFP8):
             q, s = fp8_b32_rows(t, side) if fmt == FP8_B32 else (t["fp8"], t["e8m0"])
             out[prefix(m) + ".weight"] = q.view(torch.float8_e4m3fn)
@@ -795,8 +799,8 @@ def load_matrices(f, prefix, dtype, device, verify, raw=False, widths=None, qhea
     for n in f.names():
         if n not in owned:
             v = f.get(n)
-            if n in qheal:
-                v = _check_qheal_tensor(v, qheal[n], f"{f.path}:{n}")
+            if n in manifest_overrides:
+                v = _check_manifest_override_tensor(v, manifest_overrides[n], f"{f.path}:{n}")
             out[prefix(n)] = v
     return out
 
@@ -970,22 +974,26 @@ def resolve_dense_file(root, filename, overrides):
     return os.path.join(root, "dense", filename)
 
 
-QHEAL_DENSE_SCALES = frozenset({"suh", "svh", "s4", "s8", "scale", "e8m0"})
-QHEAL_EXPERT_RE = re.compile(r"^(?:shared\.)?k\d+(?:p5)?\.(?:(?:gate|up)\.(?:su_block|svh)|down\.(?:sv_block|suh))$")
-QHEAL_SCOPE_RE = re.compile(r"^(?:(dense\.L\d{3}|experts\.L\d{3}|vocab)|(extra\.[^.]+))\.(.+)$")
+MANIFEST_OVERRIDE_DENSE_SCALES = frozenset({"suh", "svh", "s4", "s8", "scale", "e8m0"})
+MANIFEST_OVERRIDE_EXPERT_RE = re.compile(
+    r"^(?:shared\.)?k\d+(?:p5)?\.(?:(?:gate|up)\.(?:su_block|svh)|down\.(?:sv_block|suh))$"
+)
+MANIFEST_OVERRIDE_SCOPE_RE = re.compile(r"^(?:(dense\.L\d{3}|experts\.L\d{3}|vocab)|(extra\.[^.]+))\.(.+)$")
 MANIFEST_SLICE_RE = re.compile(r"^slices\.tp(\d+)\.([^.]+)\.rank(\d+)\.(.+)$")
 
 
-def _check_qheal_tensor(base, ov, label):
+def _check_manifest_override_tensor(base, ov, label):
     if ov.dtype != base.dtype or ov.shape != base.shape:
-        raise ValueError(f"qheal {label}: expected {base.dtype} {list(base.shape)}, got {ov.dtype} {list(ov.shape)}")
+        raise ValueError(
+            f"manifest override {label}: expected {base.dtype} {list(base.shape)}, got {ov.dtype} {list(ov.shape)}"
+        )
     if ov.is_floating_point() and not torch.isfinite(ov).all():
-        raise ValueError(f"qheal {label}: non-finite values")
+        raise ValueError(f"manifest override {label}: non-finite values")
     return ov
 
 
-def load_qheal(root, manifest):
-    """Per-manifest qheal side-vector and norm overrides from a safetensors manifest (FORMAT.md "Manifest safetensors"),
+def load_manifest_overrides(root, manifest):
+    """Per-manifest side-vector and norm overrides from a safetensors manifest (FORMAT.md "Manifest safetensors"),
     keyed by {scope: {stored_name: tensor}} where scope is `dense.Lnnn`, `vocab`, `extra.NAME`, or `experts.Lnnn`."""
     path = manifest.get("_manifest_path") if manifest else None
     if not path:
@@ -998,14 +1006,14 @@ def load_qheal(root, manifest):
     for full_name in f.names():
         if MANIFEST_SLICE_RE.match(full_name):
             continue
-        m = QHEAL_SCOPE_RE.match(full_name)
+        m = MANIFEST_OVERRIDE_SCOPE_RE.match(full_name)
         if not m:
             raise ValueError(f"{f.path}: invalid manifest tensor namespace {full_name!r}")
         scope = m.group(1) or m.group(2)
         stored = m.group(3)
         t = f.get(full_name)
         if t.is_floating_point() and not torch.isfinite(t).all():
-            raise ValueError(f"{f.path}: qheal {full_name} has non-finite values")
+            raise ValueError(f"{f.path}: manifest override {full_name} has non-finite values")
         out.setdefault(scope, {})[stored] = t
     return out
 
@@ -1032,16 +1040,19 @@ def load_manifest_slices(manifest, tp, store, rank):
 def load_layer(root, manifest, L, dtype=torch.bfloat16, device="cpu", verify=False, raw=False):
     """Every tensor of layer L under its HF names; experts at the manifest's widths. With raw, experts in a native
     store come back as the source's (weight, scale)."""
-    qheal = load_qheal(root, manifest)
+    manifest_overrides = load_manifest_overrides(root, manifest)
     overrides = dense_overrides(manifest)
     f = SafeFile(resolve_dense_file(root, f"exlr8-dense-{L:03d}.safetensors", overrides))
     pre = f.meta.get("hf_prefix") or f"{f.meta.get('tensor_prefix', GLM53['tensor_prefix'])}{L}."
     widths = dense_widths(manifest, L)
-    out = load_matrices(f, lambda n: pre + n, dtype, device, verify, raw, widths, qheal=qheal.get(f"dense.L{L:03d}"))
+    out = load_matrices(
+        f, lambda n: pre + n, dtype, device, verify, raw, widths,
+        manifest_overrides=manifest_overrides.get(f"dense.L{L:03d}"),
+    )
     m = manifest["layers"].get(str(L))
     if m is None:                    # a dense MLP layer: no experts
         return out
-    x = ExpertLayer(root, L, device, qheal=qheal.get(f"experts.L{L:03d}"))
+    x = ExpertLayer(root, L, device, manifest_overrides=manifest_overrides.get(f"experts.L{L:03d}"))
     names = x.m["expert_names"]
 
     def put(e, p, width, name):
@@ -1100,8 +1111,8 @@ def load_vocab(root, dtype=torch.bfloat16, device="cpu", verify=False, raw=False
     f = SafeFile(path)
     check_format(f)
     names = _vocab_names(f)
-    qheal = load_qheal(root, manifest).get("vocab") if manifest else None
-    return load_matrices(f, lambda n: names.get(n, n), dtype, device, verify, raw, qheal=qheal)
+    manifest_overrides = load_manifest_overrides(root, manifest).get("vocab") if manifest else None
+    return load_matrices(f, lambda n: names.get(n, n), dtype, device, verify, raw, manifest_overrides=manifest_overrides)
 
 
 def _discover_dense_files(root, overrides=()):
