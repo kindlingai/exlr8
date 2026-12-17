@@ -1,0 +1,105 @@
+{
+  "weights_revision": "80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
+  "input": "Kimi-K3.1-Pro L41 E34",
+  "official": {
+    "build": "exlr8enc 0.1.26",
+    "wall_s": 241.9,
+    "search_s": 231.52,
+    "MHz": 2385,
+    "gss_width": 1
+  },
+  "v22": {
+    "wall_s": 32.56,
+    "search_s": 25.067,
+    "repeat_search_s": 25.111,
+    "gss_s": 2.238,
+    "err_s": 0.957,
+    "MHz": 2346,
+    "celsius": 81,
+    "gss_width": 3,
+    "search_speedup": 9.24
+  },
+  "quality": [
+    {
+      "width": "B=3",
+      "k": "K0.75",
+      "tensor": "w1",
+      "projection": "gate_proj",
+      "official": "0.185865",
+      "v22": "0.185518",
+      "change": "-0.187%"
+    },
+    {
+      "width": "B=3",
+      "k": "K0.75",
+      "tensor": "w3",
+      "projection": "up_proj",
+      "official": "0.187682",
+      "v22": "0.187083",
+      "change": "-0.319%"
+    },
+    {
+      "width": "B=3",
+      "k": "K0.75",
+      "tensor": "w2",
+      "projection": "down_proj",
+      "official": "0.205417",
+      "v22": "0.204198",
+      "change": "-0.593%"
+    },
+    {
+      "width": "B=4",
+      "k": "K1.00",
+      "tensor": "w1",
+      "projection": "gate_proj",
+      "official": "0.119126",
+      "v22": "0.118867",
+      "change": "-0.217%"
+    },
+    {
+      "width": "B=4",
+      "k": "K1.00",
+      "tensor": "w3",
+      "projection": "up_proj",
+      "official": "0.119980",
+      "v22": "0.119948",
+      "change": "-0.027%"
+    },
+    {
+      "width": "B=4",
+      "k": "K1.00",
+      "tensor": "w2",
+      "projection": "down_proj",
+      "official": "0.139234",
+      "v22": "0.139186",
+      "change": "-0.034%"
+    },
+    {
+      "width": "B=5",
+      "k": "K1.25",
+      "tensor": "w1",
+      "projection": "gate_proj",
+      "official": "0.079284",
+      "v22": "0.079009",
+      "change": "-0.347%"
+    },
+    {
+      "width": "B=5",
+      "k": "K1.25",
+      "tensor": "w3",
+      "projection": "up_proj",
+      "official": "0.079582",
+      "v22": "0.079500",
+      "change": "-0.103%"
+    },
+    {
+      "width": "B=5",
+      "k": "K1.25",
+      "tensor": "w2",
+      "projection": "down_proj",
+      "official": "0.096355",
+      "v22": "0.096341",
+      "change": "-0.015%"
+    }
+  ]
+}

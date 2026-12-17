@@ -30,3 +30,10 @@ This can miss the globally best cycle. For an exact comparison conditional
 on a candidate's starting overlap, pass `boundary=int(candidate[0]) >> bits`.
 The tests check this constrained result against exhaustive enumeration on
 small rings. These scores measure only the supplied additive objective.
+
+## GB10 CUDA implementation
+
+The [q7x V22 kernels and measurements](q7x_sm121/) cover the device side of
+the GB10 experiment. The Python search above illustrates the join and
+fallback on supplied costs. It does not model the CUDA candidate selection,
+precision, cache or scale search.
