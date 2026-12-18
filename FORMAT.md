@@ -8,7 +8,7 @@ Reference decoder: [`loader/exlr8.py`](loader/exlr8.py).
 |---|---|---|
 | v2 | trellis widths K2-K4 in the mcg codebook, native stores | `exlr8-v2` |
 | v3 | the mul1 and pmcgx codebooks, selected by tensor name | `exlr8-v2` (unchanged) |
-| v4 | widths K0.5-K6 with pair-codebook half widths, the pmul1x codebook, fp16 (`-f16`) codebooks, mixed codebooks, manifest `requires`, [safetensors manifests](#manifest-safetensors) (qheal + optional TP slices), dense codebooks, dense matrices at several widths, [dense override subdirectories](#dense-overrides), dense [matrix descriptions](#matrix-descriptions) in metadata `matrices`, [int8 dense groups](#int8-groups) | `exlr8-v4` |
+| v4 | widths K0.5-K6 with pair-codebook half widths, the pmul1x codebook, the q7x quad codebook at K0.75, K1 and K1.25, fp16 (`-f16`) codebooks, mixed codebooks, manifest `requires`, [safetensors manifests](#manifest-safetensors) (qheal + optional TP slices), dense codebooks, dense matrices at several widths, [dense override subdirectories](#dense-overrides), dense [matrix descriptions](#matrix-descriptions) in metadata `matrices`, [int8 dense groups](#int8-groups) | `exlr8-v4` |
 
 A v4 release writes the v4 strings in every file and manifest. A v4 reader also reads `exlr8-v2` files, whose
 features are a subset; a v2 reader refuses v4 files by their `format`.
@@ -21,12 +21,12 @@ features are a subset; a v2 reader refuses v4 files by their `format`.
 | I | routed expert intermediate size | `PkK.gate.svh` width; metadata `moe_intermediate_size` | 2048 |
 | U | units per expert, I / 128 | | 16 |
 | E | routed experts in a layer | `kK.index` rows; metadata `experts` | 256 |
-| K | trellis bits per weight: 1 to 5 (6 for an `-f16` codebook), or a half-integer from 0.5 for a [pair codebook](#widths) | `widths`, `shared_widths` | 2, 3, 4 |
-| kK | width name: `k` + K, with `p5` for the half (`k4p5` is K = 4.5, `k0p5` is K = 0.5) | | `k2` `k3` `k4` |
+| K | trellis bits per weight: 1 to 5 (6 for an `-f16` codebook), a half-integer from 0.5 for a [pair codebook](#widths), or 0.75 or 1.25 for the [quad codebook](#widths) | `widths`, `shared_widths` | 2, 3, 4 |
+| kK | width name: `k` + K, with `p` for the decimal point (`k4p5` is K = 4.5, `k0p5` is K = 0.5, `k0p75` is K = 0.75) | | `k2` `k3` `k4` |
 | store | where a unit's bytes live: `kK` for trellis width K, or a [native store](#native-stores) name | | `k2` `k3` `k4` |
 | L | layer id | file name, metadata `layer` | 0-78 |
 | unit u | intermediate channels 128u..128u+127 of one expert (`half` in metadata names) | | |
-| B | bytes per unit at width K = H·16·K | | K0.5 49,152 · K1 98,304 · K2 196,608 · K3 294,912 · K4 393,216 · K4.5 442,368 · K5 491,520 · K6 589,824 |
+| B | bytes per unit at width K = H·16·K | | K0.5 49,152 · K0.75 73,728 · K1 98,304 · K1.25 122,880 · K2 196,608 · K3 294,912 · K4 393,216 · K4.5 442,368 · K5 491,520 · K6 589,824 |
 | S | stride between units: B, or ⌈B / 65,536⌉·65,536 if `pad_halves` | | B |
 
 H and I are multiples of 128; the shared expert has intermediate size I. Layers 0..`first_moe_layer`−1 are dense MLP; layers ≥ `num_hidden_layers` are MTP layers.
@@ -97,7 +97,7 @@ A file whose experts use different codebooks suffixes them `.mix` and adds a cod
 | metadata | value |
 |---|---|
 | `layer`, `hessian`, `pad_halves`, `index_file` | |
-| `k` | K as a decimal, e.g. `4` or `4.5` |
+| `k` | K as a decimal, e.g. `4`, `4.5` or `0.75` |
 | `gate_up_order` | `grouped` |
 | `down_order` | `item128` |
 | `codebook` | required when the codebook is not mcg; `mix` in a mixed file |
@@ -162,7 +162,7 @@ xxhash64, seed 0, over: the unit's B trellis bytes ‖ its 128 channel values (g
 | step | operation |
 |---|---|
 | bits → stream | int16 words in pairs, the two words of each pair swapped; bits MSB first; 256·K bits, read as a ring (wrapping) |
-| stream → states | mcg, mul1 (and their `-f16` forms): K bits per value; state i = the 16 bits ending at bit K(i + 1). pmcgx, pmul1x (the pair codebooks): see [Codebook](#codebook) |
+| stream → states | mcg, mul1 (and their `-f16` forms): K bits per value; state i = the 16 bits ending at bit K(i + 1). pmcgx, pmul1x (the pair codebooks) and q7x (the quad codebook): see [Codebook](#codebook) |
 | codebook | the file's codebook, below, or in a mixed file the expert's |
 | rounding | E4M3 codebooks: v → E4M3 (nearest even, clamp ±448) → fp32 (required). `-f16` codebooks: none, v is the fp16 value |
 | placement | stream position j = 8t + i, t = 0..31, i = 0..7; r0 = 2(t mod 4), c0 = ⌊t/4⌋; (row, col) = [(r0,c0), (r0+1,c0), (r0+8,c0), (r0+9,c0), (r0,c0+8), (r0+1,c0+8), (r0+8,c0+8), (r0+9,c0+8)][i] |
@@ -171,7 +171,8 @@ xxhash64, seed 0, over: the unit's B trellis bytes ‖ its 128 channel values (g
 
 ## Codebook
 
-The hash from trellis state to value. Σb is the sum of the four bytes of x, and x.bᵢ is byte i of x (x.b₀ the lowest).
+The hash from trellis state to value. Σb is the sum of the four bytes of x, x.bᵢ is byte i of x (x.b₀ the lowest),
+and pop(y) is the number of 1 bits in y.
 Each codebook below rounds the result to E4M3; its `-f16` form, under [fp16 codebooks](#fp16-codebooks), keeps the
 unrounded value.
 
@@ -181,6 +182,7 @@ unrounded value.
 | mul1 | `trellis.gate.mul1` | x = (state · 0x83DCD12D) mod 2³²; v = fp16(1024 + Σb) · c + d, c = fp16 `0x1EEE`, d = fp16 `0xC931` |
 | pmcgx | `trellis.gate.pmcgx` | values 2p and 2p + 1 share one 20-bit state w, the 20 bits ending at bit 2K(p + 1), wrapping; x₁ = (w · 0xCBAC1FED) mod 2³², x₂ = (w · 0xBCA14C51) mod 2³², each masked as mcg's x; v₂ₚ = fp16(x₁ & 0xFFFF) + fp16(x₂ >> 16), v₂ₚ₊₁ = fp16(x₁ >> 16) + fp16(x₂ & 0xFFFF) |
 | pmul1x | `trellis.gate.pmul1x` | values 2p and 2p + 1 share one 20-bit state w, as in pmcgx; x₁ = (w · 0x13755EC1) mod 2³², x₂ = (w · 0xF8D9B559) mod 2³²; S₂ₚ = x₁.b₀ + x₁.b₁ + x₂.b₂ + x₂.b₃, S₂ₚ₊₁ = x₁.b₂ + x₁.b₃ + x₂.b₀ + x₂.b₁; vⱼ = fp16(1024 + Sⱼ) · c + d, with mul1's c and d |
+| q7x | `trellis.gate.q7x` | values 4p … 4p + 3 share one 20-bit state w, the 20 bits ending at bit 4K(p + 1), wrapping; x = w · 2¹²; h₁ = ⌊x · 0x13755EC1 / 2³²⌋, h₂ = ⌊x · 0xF8D9B559 / 2³²⌋ (the high 32 bits of each product); v₄ₚ = pop(h₁ & 0x3F) − 3, v₄ₚ₊₁ = pop((h₁ >> 8) & 0x3F) − 3, v₄ₚ₊₂ = pop(h₂ & 0x3F) − 3, v₄ₚ₊₃ = pop((h₂ >> 8) & 0x3F) − 3 |
 
 pmcgx and pmul1x are the pair codebooks. Each keeps K bits per value: each 20-bit state takes 2K new bits, so K may be a
 half-integer. Its `codebook` metadata names both multipliers. pmul1x is mul1's byte sum on a pair state: each value sums
@@ -188,6 +190,10 @@ two bytes of each product, the low pair of one and the high pair of the other, s
 and it shares mul1's c, d and fp16 operation order. mul1's constants put v near (Σb − 510) · c (d is the fp16 nearest
 −1534 c, so the centre sits at Σb = 510.27); the fp16 operation order is part of the definition, since the result is
 rounded to E4M3. mul1-f16 does not use this form: see [fp16 codebooks](#fp16-codebooks).
+
+q7x is the quad codebook. It keeps K bits per value: each 20-bit state takes 4K new bits, so a tile is 64 states.
+Each value is an integer from −3 to 3, which E4M3 holds exactly, so the rounding changes nothing and q7x has no
+`-f16` form. Its `codebook` metadata names both multipliers, e.g. `q7x V4 L20 0x13755EC1 0xF8D9B559, E4M3 rounding`.
 
 The tensor name selects the codebook. mcg is the unmarked default and keeps the bare tensor names; any other
 codebook suffixes them and sets `codebook` in the trellis file's metadata. Resolve each projection as
@@ -206,12 +212,14 @@ file's `codebook` records the encode it was written from and selects nothing.
 | mcg-f16, mul1-f16 | 1, 2, 3, 4, 5, 6 |
 | pmcgx, pmul1x (the pair codebooks: 2K new bits per state) | 0.5 to 5 in steps of 0.5 (2K = 1 … 10) |
 | pmcgx-f16, pmul1x-f16 | 0.5 to 6 in steps of 0.5 (2K = 1 … 12) |
+| q7x (the quad codebook: 4K new bits per state) | 0.75, 1, 1.25 (4K = 3, 4, 5) |
 
-A tile is 32·K bytes at every width (16 at K0.5, 144 at K4.5), so its 16·K words still come in pairs. Refuse a
-half-integer K with a codebook that is not a pair codebook, and K6 with an E4M3 codebook. The E4M3 rounding caps
-quality near K5: on GLM-5.3 experts it raised the Hessian-weighted error 2% at K4.5, 12% at K5 and 2.3x at K6,
-against the same encode without it, which is why the E4M3 widths stop at K5. K0.5 is meant for rarely routed
-experts.
+A tile is 32·K bytes at every width (16 at K0.5, 24 at K0.75, 144 at K4.5), so its 16·K words still come in pairs.
+Refuse a half-integer K with a codebook that is not a pair codebook, K0.75 or K1.25 with a codebook other than q7x,
+q7x at any other K, and K6 with an E4M3 codebook. At K1 every codebook has the same tile size; the codebook alone
+selects the decode. The E4M3 rounding caps quality near K5: on GLM-5.3 experts it raised the Hessian-weighted error 2%
+at K4.5, 12% at K5 and 2.3x at K6, against the same encode without it, which is why the E4M3 widths stop at K5. K0.5
+is meant for rarely routed experts.
 
 ### fp16 codebooks
 
@@ -268,8 +276,9 @@ tail-biting and stand alone, so no state crosses from one expert to the next.
 | `codebooks` | the codebook of each id, in id order, `; ` between them, each as a single-codebook file's `codebook`, e.g. `mcg 0xCBAC1FED, E4M3 rounding; pmcgx V2 L20 0xCBAC1FED 0xBCA14C51, E4M3 rounding` |
 
 Refuse the file if an id has no entry in `codebooks`, or if an expert's id names a codebook you do not implement.
-At a half-integer K every entry must be a pair codebook, and at K6 an `-f16` codebook. The id joins the [expert checksum](#expert-checksum), so a
-unit checked against its checksum is checked against its codebook too.
+At a half-integer K every entry must be a pair codebook, at K0.75 and K1.25 q7x, and at K6 an `-f16` codebook. The id
+joins the [expert checksum](#expert-checksum), so a unit checked against its checksum is checked against its codebook
+too.
 
 ### Test values
 
@@ -307,6 +316,18 @@ E4M3, written back as fp16. mcg-f16 and pmcgx-f16 decode to v; the mul1-f16 and 
 | `0xbeef5` | `ae2e` | `9770` | `ae00` | `9800` | −14 | 0 |
 | `0xfffff` | `ad50` | `3974` | `ad80` | `3980` | −12 | 101 |
 
+q7x values are integers, the same in fp16 and E4M3:
+
+| q7x state | v₄ₚ | v₄ₚ₊₁ | v₄ₚ₊₂ | v₄ₚ₊₃ |
+|---|---|---|---|---|
+| `0x00000` | −3 | −3 | −3 | −3 |
+| `0x00001` | 2 | −2 | 0 | 1 |
+| `0x12345` | 0 | 1 | 2 | −1 |
+| `0x7ffff` | 0 | 1 | 1 | 0 |
+| `0x80000` | −2 | 2 | 0 | 0 |
+| `0xbeef5` | 2 | −1 | 0 | 1 |
+| `0xfffff` | −1 | 1 | 0 | 0 |
+
 Whole tables: the sha256 over every state in order, 0 to 2¹⁶ − 1 (pair codebooks 2²⁰ − 1). The fp16 table holds each v
 as a little-endian u16 (pair codebooks: v₂ₚ, then v₂ₚ₊₁); the E4M3 table holds each rounded value as one E4M3 byte.
 
@@ -320,6 +341,8 @@ as a little-endian u16 (pair codebooks: v₂ₚ, then v₂ₚ₊₁); the E4M3 t
 mul1-f16's table, each Σb − 510 as a little-endian i16: `85abd370a7531193db8b9df21a70a0a4dd870464ea74d7f33fff5db3213b929b`.
 pmul1x-f16's table, S₂ₚ − 510 then S₂ₚ₊₁ − 510 for each state, the same way:
 `1371509153e88d27e56616f2aadff81a2c3e3c5043f8fd1829606198cc9cd9a8`.
+q7x's table, v₄ₚ … v₄ₚ₊₃ for each state, one i8 each:
+`816e8f1d64a391250e3c851e8af9579e02607a8a2b84ef29c7b735d3e36a25f8`.
 
 Tiles: one tile of 32·K bytes with byte j = (37j + 11) mod 256, decoded through stream, states, codebook, rounding
 and placement to 256 fp32 values, row-major (input, output), little-endian. The sha256 of those 1,024 bytes:
@@ -334,10 +357,12 @@ and placement to 256 fp32 values, row-major (input, output), little-endian. The 
 | pmcgx-f16 | K5.5 `8d06db3bf149c785` · K6 `b888e32d22699015` |
 | pmul1x | K0.5 `2d5246bb48deff89` · K1 `8025036245972646` · K1.5 `37f9be48867ea152` · K2 `98da956a07adbc79` · K2.5 `f4946c25b34b2fe0` · K3 `7a72d1dd5f2c8478` · K3.5 `90a0efed5e77528e` · K4 `79d9ba536e499ff0` · K4.5 `62c17e5462268df4` · K5 `8829e7991f56a46c` |
 | pmul1x-f16 | K5.5 `77a36b43b71e4c6b` · K6 `aebf5b38d2a71e33` |
+| q7x | K0.75 `60be2fb85e3b169f` · K1 `8fd430c22ac032ec` · K1.25 `925d3df60388d162` |
 
 These match gr8's separate implementation (engine/loader-rs) on every state of each codebook and on random tiles at
-K1-K5 in each codebook, except mul1-f16, pmul1x and pmul1x-f16, which only the reference loader checks so far.
-`loader/test_exlr8.py` checks the reference loader against them.
+K1-K5 in each codebook, except mul1-f16, pmul1x and pmul1x-f16, which only the reference loader checks so far, and
+q7x, whose table also matches exlr8enc's search table. `loader/test_exlr8.py` checks the reference loader against
+them.
 
 ## Native stores
 
@@ -412,8 +437,8 @@ and v4 files written before it) describes each matrix by its record's legacy fie
 | `fp32` | 7 | `fp32` [out, in] | as stored |
 | `row-trellis kK` | 9 | `rows` U8 [out, in/256 · 32K], `suh` F16 [in], `svh` F16 [out] | see [Row trellis](#row-trellis) |
 
-kK is a [width name](#symbols) (`trellis k4`, `row-trellis k4p5`). The codebook stays in the tensor name
-(`M.trellis.pmcgx`, see [Dense codebooks](#dense-codebooks)), not in the format string.
+kK is a [width name](#symbols) (`trellis k4`, `row-trellis k4p5`, `trellis k0p75`). The codebook stays in the tensor
+name (`M.trellis.pmcgx`, see [Dense codebooks](#dense-codebooks)), not in the format string.
 
 ### Records
 
@@ -425,14 +450,15 @@ legacy value.
 |---|---|
 | 0 format | the format string's legacy code |
 | 1 out, 2 in | full matrix shape (not legacy) |
-| 3 K | trellis and row trellis: the width, a half-integer K as −2K (−9 for K4.5); else 0 |
+| 3 K | trellis and row trellis: the width, a half-integer K as −2K (−9 for K4.5); 0 at K0.75 and K1.25, which have no legacy value; else 0 |
 | 4 side | 0 `replicated`, 1 `out`, 2 `in` |
 | 5 unit | channels per sharding unit; 0 if replicated |
 | 6 rotation | 0 `own`; i ≥ 1: entry i of metadata `rotations`, a comma list (absent: 1 `attn_in`, 2 `q_resid`, 3 `mlp_in`) |
 | 7 solve | 0 `rtn` (or `copy`), 1 `hessian` |
 
 Refuse a matrix whose nonzero legacy field disagrees with its description. A format with no legacy code, such as
-`int8 gG`, needs `matrices`.
+`int8 gG`, needs `matrices`, and so does a trellis or row trellis matrix at K0.75 or K1.25: its format string alone
+gives its width.
 
 | file | contents |
 |---|---|

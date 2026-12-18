@@ -76,7 +76,7 @@ E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -
 MCG = 0xCBAC1FED
 MCG2 = 0xBCA14C51               # pmcgx's second multiplier
 MUL1 = 0x83DCD12D
-PMUL1X = (0x13755EC1, 0xF8D9B559)   # pmul1x's two multipliers
+PMUL1X = (0x13755EC1, 0xF8D9B559)   # pmul1x's two multipliers, which q7x also uses
 # mul1's scale and offset, exactly the fp16 bit patterns the kernel holds: v = fp16(1024 + byte_sum) * C + D.
 C_MUL1 = 0.00676727294921875    # fp16 0x1EEE
 D_MUL1 = -10.3828125            # fp16 0xC931
@@ -85,6 +85,9 @@ D_MUL1 = -10.3828125            # fp16 0xC931
 CODEBOOKS = {"mcg": (16, ("0xCBAC1FED",)), "mul1": (16, ("0x83DCD12D",)), "pmcgx": (20, ("0xCBAC1FED", "0xBCA14C51")),
              "pmul1x": (20, ("0x13755EC1", "0xF8D9B559"))}
 CODEBOOKS.update({f"{k}-f16": v for k, v in list(CODEBOOKS.items())})
+# q7x, the quad codebook, has no -f16 form: its values are integers, exact in E4M3.
+CODEBOOKS["q7x"] = (20, ("0x13755EC1", "0xF8D9B559"))
+QUAD_WIDTHS = (0.75, 1, 1.25)
 # The byte-sum codebooks: their -f16 forms decode to the exact integer (byte sum - 510) * C_MUL1, not the fp16 v.
 BYTE_SUM = ("mul1", "pmul1x")
 FORMATS = ("exlr8-v2", "exlr8-v4")
@@ -168,17 +171,43 @@ def is_pair(cb):
     return cb.removesuffix("-f16") in ("pmcgx", "pmul1x")
 
 
+def is_quad(cb):
+    """q7x: one 20-bit state per four weights, 4K new bits per state."""
+    return cb == "q7x"
+
+
 def check_width(K, cb):
     """Raises ValueError unless codebook cb has width K (FORMAT.md "Widths")."""
-    top = 6 if cb.endswith("-f16") else 5
-    low, step = (0.5, 0.5) if is_pair(cb) else (1, 1)
-    if not (low <= K <= top and (K / step) == int(K / step)):
+    if is_quad(cb):
+        ok = K in QUAD_WIDTHS
+    else:
+        top = 6 if cb.endswith("-f16") else 5
+        low, step = (0.5, 0.5) if is_pair(cb) else (1, 1)
+        ok = low <= K <= top and (K / step) == int(K / step)
+    if not ok:
         raise ValueError(f"codebook {cb} has no width K{K}")
 
 
 def width_name(K):
-    """k4, or k4p5 for K = 4.5 (FORMAT.md "Symbols")."""
-    return f"k{int(K)}" + ("p5" if K != int(K) else "")
+    """k4, or k4p5 for K = 4.5 and k0p75 for K = 0.75 (FORMAT.md "Symbols")."""
+    return "k" + str(parse_width(str(K))).replace(".", "p")
+
+
+WIDTH_NAME = r"k\d+(?:p5|p25|p75)?"
+
+
+def name_width(wname):
+    """A width name's K: k4 is 4, k4p5 is 4.5, k0p75 is 0.75. Raises ValueError for anything else."""
+    K = parse_width(wname.removeprefix("k").replace("p", ".")) if re.fullmatch(WIDTH_NAME, wname) else None
+    if K is None or width_name(K) != wname:
+        raise ValueError(f"{wname!r} is not a width name")
+    return K
+
+
+def legacy_width(K):
+    """Record field 3's legacy value for width K: K, a half-integer as -2K, and 0 for a quarter width, which has no
+    legacy value."""
+    return K if K == int(K) else -int(2 * K) if 2 * K == int(2 * K) else 0
 
 
 def _fp16(v):
@@ -212,11 +241,28 @@ def byte_sum(states, cb):
     return mul1_byte_sum(states) if cb.removesuffix("-f16") == "mul1" else pmul1x_byte_sums(states)
 
 
+def q7x_values(states):
+    """q7x's hash: [..., 4], the integers of weights 4p..4p + 3, each in -3..3. x = (w << 12) mod 2^32;
+    h1 and h2 are the high 32 bits of x * c1 and x * c2; each weight is popcount(6 bits) - 3, from bits 0-5 and 8-13
+    of h1, then of h2."""
+    x = (states & 0xFFFFF) << 12
+    vals = []
+    for c in PMUL1X:
+        h = (x * c) >> 32
+        for shift in (0, 8):
+            six = (h >> shift) & 0x3F
+            vals.append(sum((six >> b) & 1 for b in range(6)) - 3)
+    return torch.stack(vals, -1)
+
+
 def codebook_f16(states, cb="mcg"):
     """Trellis states -> the codebook's fp16 values, before any rounding. mcg and mul1 take 16-bit states and give one
     value each; pmcgx and pmul1x take 20-bit pair states and give [..., 2], the values of weights 2p and 2p + 1. The
-    -f16 forms hash the same way; mul1-f16 and pmul1x-f16 then take a different value (see codebook)."""
+    -f16 forms hash the same way; mul1-f16 and pmul1x-f16 then take a different value (see codebook). q7x takes
+    20-bit quad states and gives [..., 4], the integers of weights 4p..4p + 3."""
     name = cb.removesuffix("-f16")
+    if cb == "q7x":
+        return q7x_values(states).half()
     if name == "mcg":
         x = _mask(((states & 0xFFFF) * MCG) & 0xFFFFFFFF)
         return _fp16(x & 0xFFFF) + _fp16(x >> 16)
@@ -265,10 +311,12 @@ def ring_states(bits, ends, width):
 
 def decode_tiles(raw, K, cb="mcg"):
     """Packed tiles, uint8 [n, 32K] -> fp32 [n, 16, 16], (input, output) within each tile. K may be a half-integer
-    for a pair codebook."""
+    for a pair codebook, or 0.75 or 1.25 for q7x."""
     n, dev = raw.shape[0], raw.device
     bits = tile_bits(raw, K)
-    if is_pair(cb):         # pair p: the 20 bits ending at bit 2K(p + 1)
+    if is_quad(cb):         # quad p: the 20 bits ending at bit 4K(p + 1)
+        vals = codebook(ring_states(bits, (torch.arange(64, device=dev) + 1) * int(4 * K), 20), cb).reshape(n, 256)
+    elif is_pair(cb):       # pair p: the 20 bits ending at bit 2K(p + 1)
         vals = codebook(ring_states(bits, (torch.arange(128, device=dev) + 1) * int(2 * K), 20), cb).reshape(n, 256)
     else:                   # value i: the 16 bits ending at bit K(i + 1)
         vals = codebook(ring_states(bits, (torch.arange(256, device=dev) + 1) * int(K), 16), cb)
@@ -532,12 +580,11 @@ class ExpertLayer:
 # ---------------------------------------------------------------- dense and vocabulary
 
 def parse_format(text):
-    """A dense format string (FORMAT.md "Format strings") as (kind, field 3): K encoded as in the record for trellis
-    and row trellis (a half width as -2K), G for int8 gG, else 0."""
-    m = re.fullmatch(r"(trellis|row-trellis) k(\d+)(p5)?", text)
+    """A dense format string (FORMAT.md "Format strings") as (kind, K or G): the width for trellis and row trellis,
+    G for int8 gG, else 0."""
+    m = re.fullmatch(r"(trellis|row-trellis) (k\S+)", text)
     if m:
-        K = int(m.group(2))
-        return (TRELLIS if m.group(1) == "trellis" else ROWS), (-(2 * K + 1) if m.group(3) else K)
+        return (TRELLIS if m.group(1) == "trellis" else ROWS), name_width(m.group(2))
     m = re.fullmatch(r"int8 g(16|32|64|128)", text)
     if m:
         return INT8, int(m.group(1))
@@ -553,30 +600,36 @@ ROTATIONS = ("attn_in", "q_resid", "mlp_in")      # legacy field 6 = 1, 2, 3 whe
 
 
 def matrix_record(f, base, matrices):
-    """base's record as the decoders read it, field 0 = its kind and field 3 = K or G, from its `matrices`
-    description (FORMAT.md "Matrix descriptions"), whose legacy fields must be 0 or agree; or, in a file without
-    `matrices`, the record's own legacy fields."""
+    """base's record as the decoders read it, field 0 = its kind, and its K or G, from its `matrices` description
+    (FORMAT.md "Matrix descriptions"), whose legacy fields must be 0 or agree; or, in a file without `matrices`, the
+    record's own legacy fields."""
     rec = f.get(base + ".record").clone()
     if matrices is None:
         if int(rec[0]) not in (TRELLIS, INT4, MXFP8, FP8_BLOCK, FP8_ROW, BF16, FP32, FP8_B32, ROWS):
             raise ValueError(f"{f.path}: {base} has legacy format {int(rec[0])} and the file has no matrices")
-        return rec
+        return rec, record_value(rec)
     if base not in matrices:
         raise ValueError(f"{f.path}: matrices does not describe {base}")
     d = matrices[base]
-    kind, field3 = parse_format(d["format"])
+    kind, value = parse_format(d["format"])
     side = SIDES[d["side"]]
     unit = d.get("unit", 0)
     names = [x.strip() for x in f.meta["rotations"].split(",")] if "rotations" in f.meta else list(ROTATIONS)
     rot = d.get("rotation", "own")
     rot = 0 if rot == "own" else names.index(rot) + 1 if rot in names else None    # None: no legacy number
-    legacy = {0: 0 if kind == INT8 else kind, 3: field3 if kind in (TRELLIS, ROWS) else 0, 4: side, 5: unit, 6: rot,
-              7: SOLVES[d["solve"]]}
+    legacy = {0: 0 if kind == INT8 else kind, 3: legacy_width(value) if kind in (TRELLIS, ROWS) else 0, 4: side,
+              5: unit, 6: rot, 7: SOLVES[d["solve"]]}
     for field, want in legacy.items():
         if int(rec[field]) != 0 and int(rec[field]) != want:
             raise ValueError(f"{f.path}: {base} record field {field} is {int(rec[field])}, its description {d}")
-    rec[0], rec[3], rec[4], rec[5], rec[7] = kind, field3, side, unit, SOLVES[d["solve"]]
-    return rec
+    rec[0], rec[3], rec[4], rec[5], rec[7] = kind, legacy[3], side, unit, legacy[7]
+    return rec, value
+
+
+def record_value(rec):
+    """K or G from a record's legacy field 3: a half width is written as -2K."""
+    v = int(rec[3])
+    return v if v >= 0 else -v / 2
 
 
 def file_matrices(f):
@@ -607,14 +660,14 @@ def file_matrices(f):
     return matrices
 
 
-def decode_dense(rec, t, device="cpu", cb="mcg"):
+def decode_dense(rec, t, device="cpu", cb="mcg", K=None):
     """One dense matrix as an HF weight (out, in) fp32. rec: the 8-field record as matrix_record gives it (field 0
-    the kind, field 3 K or G, field 4 the side), t: {suffix: tensor} as stored, with a trellis matrix's data under
-    `trellis` whatever its codebook cb."""
-    fmt, out, inp, K, side = (int(x) for x in rec[:5])
+    the kind, field 4 the side), K: the K or G matrix_record gives with it (None: from the legacy field 3), t:
+    {suffix: tensor} as stored, with a trellis matrix's data under `trellis` whatever its codebook cb."""
+    fmt, out, inp, _, side = (int(x) for x in rec[:5])
     if fmt not in DATA:
         raise ValueError(f"dense format {fmt} is not one of {sorted(DATA)}")
-    K = K if K >= 0 else -K / 2      # a half width is written as -2K
+    K = record_value(rec) if K is None else K
     t = {k: (v.clone() if v.device.type == "cpu" and str(device) != "cpu" else v).to(device) for k, v in t.items()}
     if fmt == ROWS:         # tile t of row r: values 256t.. in stream order, rotated along the row only
         check_width(K, cb)
@@ -713,7 +766,7 @@ def dense_matrices(f, widths=None):
             continue
         base = n[:-len(".record")]
         m, _, w = base.rpartition(".")
-        if m and re.fullmatch(r"k\d+(p5)?", w) and f"{m}.record" not in names:
+        if m and re.fullmatch(WIDTH_NAME, w) and f"{m}.record" not in names:
             stored.setdefault(m, {})[w] = base
         else:
             stored[base] = {None: base}
@@ -730,7 +783,7 @@ def dense_matrices(f, widths=None):
 
     def tensors(base):
         """base's codebook and {data suffix: tensor name}, checked against the `codebooks` metadata."""
-        fmt = int(matrix_record(f, base, matrices)[0])
+        fmt = int(matrix_record(f, base, matrices)[0][0])
         codes = "rows" if fmt == ROWS else "trellis"
         found = [n[len(f"{base}.{codes}."):] for n in names if n.startswith(f"{base}.{codes}.")]
         cb = found[0] if found else "mcg"
@@ -773,7 +826,7 @@ def load_matrices(f, prefix, dtype, device, verify, raw=False, widths=None, qhea
                 raise ValueError(f"qheal {name}: not an eligible dense scale or vector in {f.path}")
     out = {}
     for m, (base, cb, data) in mats.items():
-        rec = matrix_record(f, base, matrices)
+        rec, K = matrix_record(f, base, matrices)
         fmt, side = int(rec[0]), int(rec[4])
         t = {s: f.get(n) for s, n in data.items()}
         if verify:
@@ -791,7 +844,7 @@ def load_matrices(f, prefix, dtype, device, verify, raw=False, widths=None, qhea
         elif raw and fmt == BF16:
             out[prefix(m) + ".weight"] = t["bf16"]
         else:
-            out[prefix(m) + ".weight"] = decode_dense(rec, t, device, cb).to(dtype).cpu()
+            out[prefix(m) + ".weight"] = decode_dense(rec, t, device, cb, K).to(dtype).cpu()
     for n in f.names():
         if n not in owned:
             v = f.get(n)
@@ -837,9 +890,7 @@ def check_requires(manifest):
         wname, cb = item.split()
         if cb not in CODEBOOKS:
             raise ValueError(f"requires {item!r}: codebook {cb} is not one of {sorted(CODEBOOKS)}")
-        K = parse_width(wname.removeprefix("k").replace("p5", ".5"))
-        if width_name(K) != wname:
-            raise ValueError(f"requires {item!r}: {wname} is not a width name")
+        K = name_width(wname)
         check_width(K, cb)
     for store in req["stores"]:
         if store not in NATIVE:
@@ -971,7 +1022,7 @@ def resolve_dense_file(root, filename, overrides):
 
 
 QHEAL_DENSE_SCALES = frozenset({"suh", "svh", "s4", "s8", "scale", "e8m0"})
-QHEAL_EXPERT_RE = re.compile(r"^(?:shared\.)?k\d+(?:p5)?\.(?:(?:gate|up)\.(?:su_block|svh)|down\.(?:sv_block|suh))$")
+QHEAL_EXPERT_RE = re.compile(rf"^(?:shared\.)?{WIDTH_NAME}\.(?:(?:gate|up)\.(?:su_block|svh)|down\.(?:sv_block|suh))$")
 QHEAL_SCOPE_RE = re.compile(r"^(?:(dense\.L\d{3}|experts\.L\d{3}|vocab)|(extra\.[^.]+))\.(.+)$")
 MANIFEST_SLICE_RE = re.compile(r"^slices\.tp(\d+)\.([^.]+)\.rank(\d+)\.(.+)$")
 
