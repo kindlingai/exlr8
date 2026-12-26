@@ -15,7 +15,7 @@ cannot reproduce calib-2m-v1 exactly. See [sources/claude-code-sessions/README.m
 
 The current `code.jsonl` and `structured.jsonl` exclude 171 records whose attribution labels were AGPL-3.0 (64), LGPL-2.1 (54), MPL-2.0 (47), EPL-1.0 (3), or unknown (3). This removes 155 code records and 16 structured records. Retained source records keep their original bytes; attribution line numbers now refer to the filtered files. The source metadata gives the new counts and SHA-256 digests.
 
-The token array and original manifest below describe the historical, unfiltered export. They have not been regenerated from these curated sources. Filtering the text files does not establish that the existing token rows exclude the removed material.
+The legacy 2M token array now omits all 219 code and structured rows because their document-level provenance cannot establish which rows contain removed records. The 439 unaffected rows remain byte-identical and in their original order. `rows.json` uses new contiguous row indices and preserves each original row identity. No tokenizer or model was run. The original manifest remains historical provenance for the unfiltered export.
 
 ## Files
 
@@ -24,10 +24,10 @@ The token array and original manifest below describe the historical, unfiltered 
 | `sources/<name>.jsonl`, `<name>.meta.json` | the public sources; code and structured records are filtered as described above (current digests in their source metadata) |
 | `sources/commitpackft-attribution.jsonl` | repository, commit, path and licence of every commitpackft record in `code.jsonl` and `structured.jsonl` |
 | `calib-2m.npy.json` | the manifest from `calib_tokens.py`; the private source is reduced to its counts |
-| `calib-2m-public.npy` | int32 `[658, 2048]`: the rows of calib-2m.npy that came from public sources (617 calibration, 41 held-out), in their original order |
+| `calib-2m-public.npy` | int32 `[439, 2048]`: retained rows of the legacy public export (411 calibration, 28 held-out), after all code and structured rows were removed |
 | `rows.json` | for each row of `calib-2m-public.npy`: its index in calib-2m.npy (`original_row`, 0-1040; 977 and up are held-out), `source`, `heldout`, and `source_row`, its index among that source's calibration or held-out rows as `calib_tokens.py` packs them |
 
-## Mix
+## Historical mix before filtering
 
 | source | dataset | licence | weight | share | calibration rows | held-out rows |
 |---|---|---|---|---|---|---|
@@ -76,7 +76,7 @@ Pinned revisions:
 
 ## Historical row provenance
 
-This section describes the original export before source filtering. The current filtered sources cannot reproduce it byte-for-byte.
+This section describes the original export before source filtering. The current filtered sources cannot reproduce that original array byte-for-byte. The current public array is the original public export with all code and structured rows omitted.
 
 Running `calib_tokens.py` again on the same 13 source files, with the arguments below, gives a calib-2m.npy (sha256
 `a35da3634ef89ba87e177d25d4a6b8e783ce3e8a0dc6f8ad7080c3b7ee27f123`) and a manifest that are byte-identical to the ones
