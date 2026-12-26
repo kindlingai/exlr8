@@ -79,7 +79,7 @@ source's row `source_row` at `row`.
 
 ## Rebuilding
 
-The scripts are `requant/calib_sources.py` and `requant/calib_tokens.py` in exlr8quant.
+The original preparation used source collection and token-packing tools maintained separately from this repository.
 
 ```sh
 # Fetch the 12 public sources at the pinned revisions into sources/ (streaming).

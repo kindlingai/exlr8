@@ -81,7 +81,7 @@ def _make_piece_header(*, shared=False, mixed=False, widths=(2, 3, 4), h=128, in
         "shared_widths": w_str,
         "encoder_commit": "1234abc",
         "encoding": "2",
-        "encoder": "exlr8enc 0.1.0",
+        "encoder": "reference-encoder 0.1.0",
         "codebook": (
             "per width: k2 pmcgx V2 L20 0xCBAC1FED/0xBCA14C51; k3 mul1 0x83DCD12D; k4 mul1 0x83DCD12D, "
             "every value rounded to E4M3 inside the search (round to nearest even, saturating finite)"

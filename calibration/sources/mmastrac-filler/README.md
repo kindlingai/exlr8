@@ -21,7 +21,7 @@ was dedicated to the public domain under CC0 1.0.
 
 ## Use
 
-exlr8quant's `requant/calib_sources.py --filler DIR` turns this folder into `filler.jsonl`, and `calib_tokens.py`
+The source collector turns this folder into `filler.jsonl`, and the token packer
 packs it at weight 5 (`filler.jsonl:5`). Code files go in whole with a path line first, cut at 24,000 characters like
 every other source. The dictionary goes in as plain text: the preface and the 26 lettered chapters, with the XHTML
 markup removed.

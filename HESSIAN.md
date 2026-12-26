@@ -1,6 +1,6 @@
 # exlr8 Hessian and held-out input file format
 
-This specification defines the calibration safetensors files produced by a BF16 calibration forward pass (`calib_forward*.py`), staged in a job's Hessian store for volunteer encoders (HTTP protocol OpenAPI 3.1 v1 spec served at `https://campfire.kindlingai.dev/api/v1/openapi.json`, source in `kindlingai/exlr8quant` `site/openapi/v1.json`), and kept locally by the job owner for held-out piece verification:
+This specification defines the calibration safetensors files produced by a BF16 calibration forward pass (`calib_forward*.py`), staged in a job's Hessian store for volunteer encoders (HTTP protocol OpenAPI 3.1 v1 spec served at `https://campfire.kindlingai.dev/api/v1/openapi.json`), and kept locally by the job owner for held-out piece verification:
 
 - Routed expert Hessians: `hess-LLL-eAAA-BBB.safetensors` (and single-expert `hess-LLL-eEEE-EEE.safetensors` synthesized by the site).
 - Layer dense / shared Hessians: `hess-LLL-dense.safetensors` (plus optional `hess-LLL-dense-heldout.safetensors` and site-synthesized `hess-LLL-shared.safetensors`).
@@ -75,7 +75,7 @@ Every safetensors metadata value is a UTF-8 string. Every Hessian file and every
 
 ## Weights ID derivation
 
-`weights_id` binds Hessians, held-out inputs, jobs, and encoded pieces to one exact source checkpoint. It is defined identically to `exlr8enc`'s `hf::weights_id` (`src/hf.rs`, called by `weights::Weights::new` in `src/weights.rs`):
+`weights_id` binds Hessians, held-out inputs, jobs, and encoded pieces to one exact source checkpoint. It is defined identically to the checkpoint identity protocol:
 
 ```text
 weights_id = hex_lower(SHA-256(bytes("config.json") || bytes("model.safetensors.index.json")))
@@ -118,7 +118,7 @@ Holds the **unnormalized** second-moment activation sums accumulated over the ca
 - $H_{\text{down}}[e] = \sum_{t \in \mathcal{T}_e} a_t a_t^\top \in \mathbb{R}^{I \times I}$, where $a_t = \operatorname{act}(\text{gate}(x_t)) \odot \text{up}(x_t) \in \mathbb{R}^I$ is the input to `down_proj` (with the model's activation function and any `swiglu_limit` clamping applied during the forward pass).
 - $\text{count}[j] = |\mathcal{T}_e| \ge 0$ (may be `0` if no calibration token routed to expert `e`, in which case row `j` of `gu` and `down` is all zeros).
 
-Encoders divide by `count[j]` to obtain the empirical mean Hessian $H / \text{count}$ before applying shrinkage and damping (see `exlr8enc` `src/hess.rs` and `hess.py`).
+Encoders divide by `count[j]` to obtain the empirical mean Hessian $H / \text{count}$ before applying shrinkage and damping.
 
 ### Tensors
 
@@ -151,7 +151,7 @@ M = [[1, 2, 3],
      [3, 5, 6]]
 ```
 
-Unpacking $v$ (length $m = T(d)$) back to full symmetric $d \times d$ `F32` (matching `exlr8enc/src/hess.rs:unpack` and `hess.py:unpack`):
+Unpacking $v$ (length $m = T(d)$) back to full symmetric $d \times d$ `F32`:
 
 1. Recover dimension $d = (\lfloor\sqrt{8m + 1}\rfloor - 1) / 2$ using exact integer square root, and verify $d(d+1)/2 = m$.
 2. For every $0 \le r \le c < d$, set $M[r, c] = M[c, r] = v[\operatorname{idx}(r, c)]$.
@@ -177,7 +177,7 @@ Holds **unnormalized** full symmetric `F32` input Hessians $\sum x_t x_t^\top$ (
 | `mlp_in` | `F32` | `[H, H]` | **required** | Pooled MoE input Hessian $\sum x_t x_t^\top$ over all calibration tokens. Used both as the routed-expert shrinkage prior ($P = \text{mlp\_in} / \text{count\_mlp\_in}$) and as the shared expert's `H_gu` |
 | `count_mlp_in` | `I64` | `[1]` | **required** | Token count behind `mlp_in` (`> 0` for valid calibration files) |
 | `shared_down_in` | `F32` | `[I, I]` | **required when `shared_expert` is true** | Shared expert `down_proj` input Hessian $\sum a_t a_t^\top$ |
-| `count_shared_down_in` | `I64` | `[1]` | **required when `shared_expert` is true** | Token count behind `shared_down_in` (required by `site/src/hess.ts` when slicing shared claims; local `exlr8enc` falls back to `count_mlp_in` if absent) |
+| `count_shared_down_in` | `I64` | `[1]` | **required when `shared_expert` is true** | Token count behind `shared_down_in` (required when slicing shared claims; the reference encoder falls back to `count_mlp_in` if absent) |
 | `<other>` | `F32` | `[d, d]` | optional (model-specific) | Additional dense-projection input Hessians (e.g. `attn_in`, `q_resid`, `kv_latent`, `o_in`, `dense_down_in`, `eh_in`) |
 | `count_<other>` | `I64` | `[1]` | paired with `<other>` | Token count behind `<other>` |
 
@@ -204,7 +204,7 @@ Optional output of `calib_forward.py --dense-heldout`. Uses the exact same tenso
 
 ## `inputs-LLL.safetensors` (held-out expert inputs)
 
-Captures the MoE block's input activations and router outputs on the held-out sequences (sequences excluded from Hessian accumulation). Used on the job owner's box to compute error tables (`encode_v2.py`) and to verify uploaded pieces on unseen inputs (`quantfeed` C6, see [`PIECE.md#feeder-error-metrics-c5--c6`](PIECE.md#feeder-error-metrics-c5--c6)).
+Captures the MoE block's input activations and router outputs on the held-out sequences (sequences excluded from Hessian accumulation). Used on the job owner's box to compute error tables (`encode_v2.py`) and to verify uploaded pieces on unseen inputs (the job feeder C6, see [`PIECE.md#feeder-error-metrics-c5--c6`](PIECE.md#feeder-error-metrics-c5--c6)).
 
 ### Tensors
 
@@ -231,7 +231,7 @@ Consistency rules:
 
 ## Validation matrix
 
-| check | calibration writer | site (`hess.ts` / `window.ts`) | encoder (`exlr8enc`) | job feeder (`quantfeed`, C4/C6) |
+| check | calibration writer | site (`hess.ts` / `window.ts`) | reference encoder | job feeder (C4/C6) |
 |---|---|---|---|---|
 | Filename matches `hess-LLL-eAAA-BBB`, `hess-LLL-dense`, or `inputs-LLL` | Yes | Yes (`window.ts` on registration; `hess.ts` on lookup) | Yes | Yes |
 | Valid safetensors framing, contiguous offsets, exact tensor byte lengths | Yes | Yes (checks sliced tensor byte lengths on serve; size match on register) | Yes | Yes |
