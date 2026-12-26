@@ -1,7 +1,9 @@
 {
- "dataset": "bigcode/commitpackft",
- "revision": "fc56fe33c030c6daa414c2b112c932b8eed085e6",
- "licence": "MIT (dataset); permissively licensed source repositories only",
- "taken": "languages rust, python, typescript, c, c++, cuda, go, shell, yaml, toml, dockerfile, makefile, cmake, equal shares; half new_contents as whole files (path line first), half commits rendered as message + unified diff",
- "documents": 1709
+  "dataset": "bigcode/commitpackft",
+  "revision": "fc56fe33c030c6daa414c2b112c932b8eed085e6",
+  "licence": "See commitpackft-attribution.jsonl for retained per-record license labels",
+  "taken": "languages rust, python, typescript, c, c++, cuda, go, shell, yaml, toml, dockerfile, makefile, cmake, equal shares; half new_contents as whole files (path line first), half commits rendered as message + unified diff",
+  "documents": 1554,
+  "curation": "Removed records labeled agpl-3.0, lgpl-2.1, mpl-2.0, epl-1.0 or unknown in commitpackft-attribution.jsonl.",
+  "sha256": "13847b25db1e9d52be0bdefc060feb1e45026e057fd11c0f240ff4d861f93369"
 }
