@@ -1,6 +1,6 @@
 # exlr8 piece file format (`exlr8-v2-job`)
 
-A **piece** is the safetensors file an encoder uploads for one claimed `(job, layer, expert)` slot under the quant site's HTTP protocol (OpenAPI 3.1 v1 spec served at `https://campfire.kindlingai.dev/api/v1/openapi.json`, source in `kindlingai/exlr8quant` `site/openapi/v1.json`). It holds one expert's encoded trellis tiles and side vectors at every width required by the layer plan, plus the layer's shared sign vectors and encoding provenance.
+A **piece** is the safetensors file an encoder uploads for one claimed `(job, layer, expert)` slot under the quant site's HTTP protocol (OpenAPI 3.1 v1 spec served at `https://campfire.kindlingai.dev/api/v1/openapi.json`). It holds one expert's encoded trellis tiles and side vectors at every width required by the layer plan, plus the layer's shared sign vectors and encoding provenance.
 
 A release assembler (`exlr8writer`) later packs every layer's pieces into the release files specified in [`FORMAT.md`](FORMAT.md). A job feeder independently decodes each piece and checks its quantization error against the original weights and Hessians before closing the slot.
 
@@ -43,7 +43,7 @@ A piece is a little-endian [safetensors](https://github.com/huggingface/safetens
 | exact file size | `8 + N + last_end == total` (no trailing bytes) |
 | maximum file size | `total <= 2 * sum(required_tensor_bytes) + 16 MiB` (`maxPieceBytes`, else `413`); through-site `PUT .../piece` is also subject to the Worker 100 MB request limit |
 
-### Canonical header convention (`exlr8enc`)
+### Canonical header convention (the reference encoder)
 
 Not required by the site, but recommended for byte-reproducible pieces:
 
@@ -64,14 +64,14 @@ The site validates all keys in this table on upload (`pieceProblems`, `argsProbl
 | `format` | `"exlr8-v2-job"` | exact match | exact match |
 | `layer` | decimal layer index, e.g. `"12"` | exact match to slot `layer` | exact match to slot `layer` |
 | `experts` | decimal slot index `"<e>"` (routed), or `"none"` (shared) | routed: `== String(expert)`; shared: `== "none"` | exact match to slot |
-| `shared` | `"false"` (routed) or `"true"` (shared) | shared: `== "true"`; routed: not checked by site (`exlr8enc` always writes `"false"`) | `"false"` (routed) / `"true"` (shared) |
-| `widths` | comma-separated routed widths, e.g. `"2,3,4"` | routed: exact match to `plan.widths.join(",")` (`exlr8enc` writes both `widths` and `shared_widths`) | exact match to layer plan |
+| `shared` | `"false"` (routed) or `"true"` (shared) | shared: `== "true"`; routed: not checked by site (the reference encoder always writes `"false"`) | `"false"` (routed) / `"true"` (shared) |
+| `widths` | comma-separated routed widths, e.g. `"2,3,4"` | routed: exact match to `plan.widths.join(",")` (the reference encoder writes both `widths` and `shared_widths`) | exact match to layer plan |
 | `shared_widths` | comma-separated shared widths, e.g. `"3,4"` | shared: exact match to `plan.shared_widths.join(",")` | exact match to layer plan |
 | `codebook` | see [Codebook strings](#codebook-strings) | fallback when `codebook_k<K>` is absent: for each `K` in `W`, `(codebook_k<K> ?? codebook)` must start with the plan's prefix | selects decode codebook when `codebook_k<K>` is absent; verified against plan |
 | `codebook_k<K>` | per-width codebook string (`codebook_k2`, `codebook_k3`, `codebook_k4`); written when widths use different codebooks | checked before `codebook` for each `K` in `W`; required whenever the layer plan mixes codebooks across widths | selects per-width decode codebook; verified against plan |
 | `tail_biting` | `"two passes"` (if `refine == []`), or `"two passes, then pass 2 again at steps <r1>,<r2>,..."` (written when any width uses `pmcgx`) | if `plan.refine` is non-empty and any width in `W` uses `pmcgx`, must end with `"pass 2 again at steps " + plan.refine.join(",")` | verified against plan |
 | `hessian` | job's `hessian_id`, e.g. `"ds41-calib-2m-v2"` | exact match to `job.hessian_id` | exact match to job's `hessian_id` |
-| `damping` | decimal `sigma_reg`, e.g. `"0.01"`. Omitted by `exlr8enc` at default `0.025` | `Number(damping ?? 0.025) === plan.damping` | exact match to layer plan |
+| `damping` | decimal `sigma_reg`, e.g. `"0.01"`. Omitted by the reference encoder at default `0.025` | `Number(damping ?? 0.025) === plan.damping` | exact match to layer plan |
 | `weights_id` | 64-char lowercase hex SHA-256; see [Weights ID](#weights-id) | if model defines `weights.id` **and** piece sets `weights_id`, must match `model.weights.id` | **required** and must match job's `weights.id` |
 | `encode_args` | space-separated encode flags; see [`encode_args` and pinned flags](#encode_args-and-pinned-flags) | required; every pinned flag must equal the layer plan's value (and extra pinned flags are rejected) | verified against job plan |
 | `encoder_commit` | 7–40 lowercase hex git commit, optional `-unchecked` suffix (`-dirty` rejected) | required; validated with `encoding` by `acceptedEncoder` | recorded for provenance |
@@ -81,7 +81,7 @@ The site validates all keys in this table on upload (`pieceProblems`, `argsProbl
 
 The site checks `(codebook_k<K> ?? codebook).startsWith(prefix)` using these exact prefixes (also published under `GET /api/config` -> `codebooks`):
 
-| codebook | required prefix in piece metadata | full string written by `exlr8enc` |
+| codebook | required prefix in piece metadata | full string written by the reference encoder |
 |---|---|---|
 | `mcg` | `mcg 0xCBAC1FED` | `mcg 0xCBAC1FED, every value rounded to E4M3 inside the search (round to nearest even, saturating finite)` |
 | `mul1` | `mul1 0x83DCD12D` | `mul1 0x83DCD12D, every value rounded to E4M3 inside the search (round to nearest even, saturating finite)` |
@@ -90,14 +90,14 @@ The site checks `(codebook_k<K> ?? codebook).startsWith(prefix)` using these exa
 > [!IMPORTANT]
 > Notice the slash `/` between `pmcgx`'s two multipliers (`0xCBAC1FED/0xBCA14C51`) in `exlr8-v2-job` piece metadata, versus the space in `FORMAT.md` v4 release metadata examples. A piece using a space instead of `/` is rejected by the site with `422`.
 
-When a layer mixes codebooks across widths (e.g. `k2=pmcgx,k3=mul1,k4=mul1`), `exlr8enc` writes:
+When a layer mixes codebooks across widths (e.g. `k2=pmcgx,k3=mul1,k4=mul1`), the reference encoder writes:
 
 - `codebook`: `"per width: k2 pmcgx V2 L20 0xCBAC1FED/0xBCA14C51; k3 mul1 0x83DCD12D; k4 mul1 0x83DCD12D, every value rounded to E4M3 inside the search (round to nearest even, saturating finite)"`
 - `codebook_k2`, `codebook_k3`, `codebook_k4`: each width's single-codebook full string from the table above.
 
 ### `encode_args` and pinned flags
 
-`encode_args` is a single space-separated string recording the command arguments that reproduce the piece (excluding `--hess`, `--bf16`, and output path). `exlr8enc` formats it as:
+`encode_args` is a single space-separated string recording the command arguments that reproduce the piece (excluding `--hess`, `--bf16`, and output path). the reference encoder formats it as:
 
 ```text
 <layer> <experts_spec> [--shared] --hess-id <id> --inputs none --widths <w> --shared-widths <sw> --shrink <v> --shrink-min-erank <v> --shrink-skip-layers <v> --hess-min <v> --hess-full <v> --gss-width <v> --codebook <cb> [--damping <v>] [--refine <v>]
@@ -132,17 +132,17 @@ Any pinned flag that is missing, differs in value, or is present when the plan o
 weights_id = hex(sha256(bytes("config.json") || bytes("model.safetensors.index.json")))
 ```
 
-### Provenance and diagnostic metadata (`exlr8enc`)
+### Provenance and diagnostic metadata (the reference encoder)
 
-`exlr8enc` also writes the following keys. None are checked by the site on upload, though downstream tools (`check_v2.py` and release assembly) read several of them (noted below):
+the reference encoder also writes the following keys. None are checked by the site on upload, though downstream tools (`check_v2.py` and release assembly) read several of them (noted below):
 
 | key | example value | notes |
 |---|---|---|
 | `scheme` | `"exlr8-e4m3-v2"` | E4M3-rounded trellis scheme; read by `check_v2.py` and carried into release metadata |
 | `routed_experts` | `"384"` | model's `routed_experts` count `E` |
-| `encoder` | `"exlr8enc 0.1.0"` | encoder binary name and crate version |
+| `encoder` | `"reference-encoder 0.1.0"` | encoder binary name and crate version |
 | `exllamav3_version` | `"0.0.43"` | search kernel provenance; carried into release index metadata |
-| `torch_version` | `"none"` | `"none"` for Rust `exlr8enc`, PyTorch version for Python encoders |
+| `torch_version` | `"none"` | `"none"` for Rust the reference encoder, PyTorch version for Python encoders |
 | `gpu` | `"NVIDIA GB10"` | CUDA device name |
 | `hessian_rule` | `"shrink 8000 tokens: ..."` | human-readable regularization summary; carried into release index metadata |
 | `shrink` | `"8000"` | shrinkage prior weight `tau` |
@@ -183,9 +183,9 @@ Let `P = ""` for a routed expert slot and `P = "shared."` for the shared expert 
 
 For a 3-width slot (`K = 2, 3, 4`), there are `2 + 3 × 9 = 29` required tensors.
 
-### Diagnostic tensors written by `exlr8enc`
+### Diagnostic tensors written by the reference encoder
 
-The site allows up to 64 tensors total (any extra tensor must still obey the dtype, byte-length, and contiguity rules). `exlr8enc` writes these additional tensors for diagnostics and verification:
+The site allows up to 64 tensors total (any extra tensor must still obey the dtype, byte-length, and contiguity rules). the reference encoder writes these additional tensors for diagnostics and verification:
 
 | tensor | dtype | shape | when written | contents |
 |---|---|---|---|---|
@@ -213,7 +213,7 @@ Intermediate-side per-expert signs (`seed = 100003 * L + 1009 * e + {gate: 1, up
 
 ## Validation matrix
 
-| check | site (upload) | harvester (`window.py`) | job feeder (`quantfeed`, C5/C6) |
+| check | site (upload) | harvester (`window.py`) | job feeder (C5/C6) |
 |---|---|---|---|
 | Safetensors framing (`N <= 1 MiB`, valid JSON) | Yes (`400`) | Yes | Yes |
 | Exact file size (`8 + N + last_end == total`, `<= maxPieceBytes`) | Yes (`413` / `422`) | Yes (matches site `size`) | Yes |
@@ -278,7 +278,7 @@ Given decoded weight `W` and original reference weight `W_ref`, both in `(in, ou
 
   $$\text{proxy\_err} = \frac{\operatorname{tr}(dW^\top H \, dW)}{\operatorname{tr}(W_{\text{ref}}^\top H \, W_{\text{ref}})}$$
 
-  (Equivalently, in Hugging Face `(out, in)` orientation `W_hf = Wᵀ`, `tr(dW_hf H dW_hfᵀ) / tr(W_hf H W_hfᵀ)`.) When computed against the regularized Hessian used by the encoder, this matches the piece's `{P}herr` tensor (`exlr8enc` `src/encode.rs:proxy_err_with_denom`).
+  (Equivalently, in Hugging Face `(out, in)` orientation `W_hf = Wᵀ`, `tr(dW_hf H dW_hfᵀ) / tr(W_hf H W_hfᵀ)`.) When computed against the regularized Hessian used by the encoder, this matches the piece's `{P}herr` tensor.
 - **Plain weight error**:
 
   $$\text{plain\_err} = \frac{\|dW\|_F^2}{\|W_{\text{ref}}\|_F^2}$$
